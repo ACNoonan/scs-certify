@@ -69,3 +69,40 @@ fn local_search_trap_three_halves() {
         assert_eq!(scs2approx::solve(&s).lower_bound, 4 * k + 3, "W_max at k={}", k);
     }
 }
+
+/// `W_max` needs only the up-edge multiplicities `u(s) = m(s) - sum_c m(cs)`, summed by length:
+/// the level sum at length `l` equals the number of up edges into lengths `>= l`. So an
+/// implementation that never stores every substring can still report `W_max`.
+#[test]
+fn w_max_from_up_edge_counts() {
+    use scs2approx::counts::compute_forced_counts;
+    use scs2approx::strings::preprocess;
+    use scs2approx::vocab::Vocab;
+    let mut rng = scs2approx::rng::Rng::new(7);
+    let mut inputs: Vec<Vec<Vec<u8>>> = vec![
+        scs2approx::instances::counterexample_instance(2, 4).0,
+        scs2approx::instances::dna_shotgun_reads(250, 70, 20, 6, 1000).0,
+    ];
+    for _ in 0..300 {
+        inputs.push(scs2approx::instances::random_instance(&mut rng, b"ab", 3, 10, 3, 9));
+        inputs.push(scs2approx::instances::random_instance(&mut rng, b"abc", 3, 10, 3, 9));
+    }
+    for strings in &inputs {
+        let req = preprocess(strings);
+        if req.is_empty() {
+            continue;
+        }
+        let vocab = Vocab::build(&req);
+        let fc = compute_forced_counts(&vocab);
+        let mut up = vec![0usize; vocab.max_len + 2];
+        for vid in 1..vocab.size() {
+            up[vocab.len[vid] as usize] += (fc.m[vid] - fc.left_sum[vid]) as usize;
+        }
+        let (mut acc, mut best) = (0usize, 0usize);
+        for l in (1..=vocab.max_len).rev() {
+            acc += up[l];
+            best = best.max(acc + l - 1);
+        }
+        assert_eq!(best, fc.w_max);
+    }
+}

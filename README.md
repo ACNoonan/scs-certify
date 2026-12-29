@@ -15,7 +15,7 @@ exact solver, and measures it.
 No dependencies. Stable Rust.
 
 ```
-cargo test          # 10 tests, a few seconds
+cargo test          # 11 tests, a few seconds
 ./reproduce.sh      # rebuilds the result files below, about 1 minute
 ```
 
@@ -194,6 +194,11 @@ speed or a machine-checked artifact, look at these (descriptions from their READ
 
 All of them report the paper's bound `W`. What this repository adds is `W_max`, the comparison
 with the cycle cover bound, and the instance families in `tests/witnesses.rs`.
+
+`W_max` does not need the full substring table. Write `u(s)` for the number of up edges into
+`s` in the paper's base graph. The level sum at length `l` equals the sum of `u(s)` over all
+`s` of length at least `l`, so `W_max` is one pass over the up-edge counts that a compact
+implementation already holds (`w_max_from_up_edge_counts` in `tests/witnesses.rs`).
 
 ## License
 
