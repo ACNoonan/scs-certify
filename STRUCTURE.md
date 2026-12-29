@@ -28,6 +28,7 @@ fuzz/                     claim: adversarial search finds no violation
   <claim>_TIMINGS.txt       wall-clock times from one machine, committed, expected to differ
 
 tests/invariants.rs       cargo test
+tests/witnesses.rs        instance families with closed forms (tightness, local-search trap)
 figures/                  figures.rs draws the SVGs here from the RESULTS files
 docs/theory.md            statements and proofs the code relies on
 reproduce.sh              rebuilds every RESULTS file

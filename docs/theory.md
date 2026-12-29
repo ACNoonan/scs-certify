@@ -69,14 +69,33 @@ re-merges that order with maximum overlaps. The result is never longer than the 
 superstring. Or-Opt and Or-Opt+ accept a move only when it shortens the merged string.
 So for the final output `T'`: `T' <= T <= 2W <= 2 OPT`.
 
-## 5. Open items
+## 5. Instance families and open items
 
-These are being written up separately and will land here:
+### 5.1 Checked by `tests/witnesses.rs`
 
-- the gap between `W_max` and `OPT`: how small `W_max / OPT` can get, and whether 1/2 is a barrier
-  for any bound built from the forced counts (the fuzzer's worst case so far is in
-  `fuzz/fuzz_RESULTS.txt`);
-- tightness of the factor 2 for the raw algorithm;
-- stronger bounds, and instance families that trap the local search.
+Each statement below is asserted by a test on small members of the family. A test is not a
+proof; the proofs are being written up separately.
+
+- **Exact optimum on the Greedy counterexample family.** For the instance `S(r, P)` of
+  arXiv:2609.01365, Theorem 4.1: `W = 5Pr + 27r^2 + r` and
+  `OPT = W_max = 5Pr + 27r^2 + 4P + 18r + 2`. That is `r - 1` below the superstring length
+  `5Pr + 27r^2 + 4P + 19r + 1` the paper uses as an upper bound. The test covers five small
+  instances, and all nine rows of `greedy_counterexample_full_RESULTS.txt`, up to
+  `(r, P) = (10, 60)`, match the same formula.
+- **The factor 2 is tight for the raw algorithm.** On `{0 1 0^k, 1 0^(k+1)}` the 2-approximation
+  and trim both return `2k + 3` characters and the optimum is `k + 3`. Or-Opt repairs it.
+  Tested for `k` from 2 to 64.
+- **A local-search trap approaching 3/2.** On the six binary strings
+  `0 1^k 0`, `1 0 1^(k-1) 0`, `1^(k-1) 0 1^(2k)`, `1^k 0 1^(2k-1)`, `1^(2k-2) 0 1^(k-1)`,
+  `1^(2k-1) 0 1^(k-2)`, the optimum equals `W_max = 4k + 3`, and Or-Opt and Or-Opt+ both stop
+  at `6k + 2`, starting from the 2-approximation or from Greedy. Tested for `k` from 3 to 8.
+
+### 5.2 Not in this repository yet
+
+- How small `W_max / OPT` and `W_comp / OPT` can get. The fuzzer's worst case is in
+  `fuzz/fuzz_RESULTS.txt`; the conjectured infimum is 1/2, which would mean no approximation
+  factor below 2 can be proved from the forced counts alone.
+- Whether `W_max <= W_comp` always holds.
+- How `W_max` compares with the Held-Karp linear-programming bound.
 
 Nothing in the code or the committed results depends on these.

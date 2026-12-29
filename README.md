@@ -14,7 +14,7 @@ exact solver, and measures it.
 No dependencies. Stable Rust.
 
 ```
-cargo test          # 7 tests, a few seconds
+cargo test          # 10 tests, a few seconds
 ./reproduce.sh      # rebuilds the result files below, about 1 minute
 ```
 
