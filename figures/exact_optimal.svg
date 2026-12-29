@@ -18,6 +18,6 @@
 <rect x="200" y="116" width="400" height="22" fill="#f1f0ec"/>
 <rect x="200" y="116" width="290.8" height="22" fill="#111111"/>
 <text x="610.0" y="131.0" text-anchor="start" class="b">72.7%</text>
-<text x="666.0" y="131.0" text-anchor="start" class="">certified by W_max alone</text>
+<text x="666.0" y="131.0" text-anchor="start" class="">certified</text>
 <text x="200.0" y="168.0" text-anchor="start" class="">1000 instances, optimum from an exact solver</text>
 </svg>

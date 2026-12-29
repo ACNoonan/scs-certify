@@ -157,7 +157,7 @@ fn fig_exact() -> String {
         ("2-approximation, raw", count("raw 2-approximation"), MUTE, "optimal"),
         ("Greedy", count("Greedy"), ORANGE, "optimal"),
         ("after trim + Or-Opt", count("oropt(trim)"), BLUE, "optimal"),
-        ("... and proven optimal", count("certified optimal"), INK, "certified by W_max alone"),
+        ("... and proven optimal", count("certified optimal"), INK, "certified"),
     ];
     let h = 40.0 + bars.len() as f64 * 34.0;
     let (x0, x1) = (200.0, 600.0);
