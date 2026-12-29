@@ -1,10 +1,11 @@
 # scs-2approx
 
 A Rust implementation of the polynomial-time 2-approximation for **Shortest Common
-Superstring** from OpenAI's paper *A Polynomial-Time 2-Approximation for Shortest Common
-Superstring* (September 24, 2026), with one addition that makes it useful in practice:
-every output comes with a **lower bound on the optimum**, so you can see how close you
-are, and often prove you are exactly there.
+Superstring** from OpenAI's paper [*A Polynomial-Time 2-Approximation for Shortest Common
+Superstring*](https://github.com/openai/math/tree/main/preprints/A-Polynomial-Time-2-Approximation-for-Shortest-Common-Superstring-September-24-2026) (September 24, 2026), with one addition:
+a **stronger lower bound on the optimum**, `W_max`, built from the paper's own counts. With it
+the solver can often prove its output is a shortest superstring, including on instances where
+the paper's bound `W` cannot.
 
 Shortest Common Superstring: given strings, find the shortest string that contains each
 of them. It is NP-hard. The paper gives the first algorithm guaranteed to be within a
@@ -175,9 +176,24 @@ committed output.
 
 ## References
 
-- OpenAI. *A Polynomial-Time 2-Approximation for Shortest Common Superstring.* September 24, 2026.
+- OpenAI. [*A Polynomial-Time 2-Approximation for Shortest Common Superstring.*](https://github.com/openai/math/tree/main/preprints/A-Polynomial-Time-2-Approximation-for-Shortest-Common-Superstring-September-24-2026) September 24, 2026.
 - Chukhin, Gajjala, Harviainen, Kulikov, Mihajlin, Shibata, Smal. *The Greedy Superstring
   Conjecture Is False.* [arXiv:2609.01365](https://arxiv.org/abs/2609.01365).
+
+## Other implementations
+
+This is a small reference implementation that stores every distinct substring. If you want
+speed or a machine-checked artifact, look at these (descriptions from their READMEs):
+
+- [rob-p/practical-scs-2opt](https://github.com/rob-p/practical-scs-2opt), Rust and Python:
+  computes the counts on prefixes and suffixes only and reports inputs of 10^7 characters in seconds.
+- [MicaelZaretsky/scs2core](https://github.com/MicaelZaretsky/scs2core), C and Python.
+- [bkarak/shortest-superstring-js](https://github.com/bkarak/shortest-superstring-js), JavaScript.
+- [buberlo/veriscs](https://github.com/buberlo/veriscs), an executable packaging of the Lean proof
+  in [openai/math](https://github.com/openai/math).
+
+All of them report the paper's bound `W`. What this repository adds is `W_max`, the comparison
+with the cycle cover bound, and the instance families in `tests/witnesses.rs`.
 
 ## License
 
