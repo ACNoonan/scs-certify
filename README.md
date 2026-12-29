@@ -148,9 +148,12 @@ ordering can save. On the same 1,000 instances as section 1:
 | `W` against `CC` | 0 | 423 | 577 |
 | `W_max` against `CC+` | 0 | 340 | 660 |
 
-`W_max` equals the optimum on 744 instances and `CC+` on 305. `CC+` never beat `W_max`.
-`W = CC` on every Greedy counterexample instance, and there `W_max` is the optimum while
-`CC+` stays at `W`.
+`W_max` equals the optimum on 744 instances and `CC+` on 305. `CC+` did not beat `W_max`
+on any of the 1,000, but the two bounds are incomparable: on
+`{0111011, 011110111, 111001}` `CC+` is 16, the optimum, and `W_max` is 15. That happens
+when a string's own border (1 for `111001`) is shorter than the smallest overlap between
+two different strings (2). `W = CC` on every Greedy counterexample instance, and there
+`W_max` is the optimum while `CC+` stays at `W`.
 
 ## Limits
 

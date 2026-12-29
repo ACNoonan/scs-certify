@@ -25,6 +25,7 @@ local-search trap k=8                 6      34      35      34      34    OPT 3
 LP-gap family k=2                     4      10      11      10      10    OPT 13
 LP-gap family k=5                     4      16      17      16      16    OPT 22
 LP-gap family k=10                    4      26      27      26      26    OPT 37
+CC+ above W_max                       3      14      15      14      16    OPT 16
 dna shotgun G=100 seed 1000          35      82      83      82      82         -
 dna shotgun G=250 seed 1000          70     226     227     226     226         -
 dna shotgun G=500 seed 1000         120     364     379     357     357         -

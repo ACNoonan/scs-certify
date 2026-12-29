@@ -1,5 +1,6 @@
 //! Claim: the forced-count bounds are not the classical cycle cover bound.
-//! W is never below CC here, and W_max is never below CC+ and exceeds it on most instances.
+//! W is never below CC here. W_max and CC+ are incomparable: W_max is at least CC+ on
+//! all 1,000 random instances and above it on most, but one hand-picked instance has CC+ above W_max.
 //!
 //! CC  = minimum weight of a cycle cover of the prefix graph, with self-loops
 //!       (a string s may close on itself at a cost of its least period).
@@ -208,6 +209,9 @@ fn main() {
         ]);
         row(&format!("LP-gap family k={}", k), &s, format!("OPT {}", solve_exact_dp(&s)));
     }
+    // CC+ can exceed W_max: the string 111001 has border 1, below the smallest pairwise overlap 2.
+    let s: Vec<Vec<u8>> = vec![b"0111011".to_vec(), b"011110111".to_vec(), b"111001".to_vec()];
+    row("CC+ above W_max", &s, format!("OPT {}", solve_exact_dp(&s)));
     for &(g, n, rl, rep) in &[(100usize, 35usize, 16usize, 5usize), (250, 70, 20, 6), (500, 120, 24, 7), (1000, 180, 28, 8), (2000, 320, 30, 8), (5000, 600, 32, 9)] {
         let (reads, _) = dna_shotgun_reads(g, n, rl, rep, 1000);
         row(&format!("dna shotgun G={} seed 1000", g), &reads, "-".to_string());

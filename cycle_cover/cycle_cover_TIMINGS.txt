@@ -1,1 +1,1 @@
-cycle_cover: all instances in 7832.8 ms
+cycle_cover: all instances in 4615.9 ms
