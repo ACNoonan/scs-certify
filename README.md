@@ -135,6 +135,23 @@ toward a worse score against the exact optimum. 449,420 evaluations, no inequali
 
 The worst instances are printed in the results file.
 
+### 5. Is this the cycle cover bound in disguise?
+
+[cycle_cover/cycle_cover_RESULTS.txt](cycle_cover/cycle_cover_RESULTS.txt). The classical
+lower bound for this problem is the minimum-weight cycle cover of the prefix graph (`CC`).
+`CC+` adds the smallest pairwise overlap, which is the least the closing edge of an optimal
+ordering can save. On the same 1,000 instances as section 1:
+
+| | below | equal | above |
+|---|---|---|---|
+| `W` against `CC` | 20 | 591 | 389 |
+| `W_max` against `CC+` | 16 | 488 | 496 |
+
+`W_max` equals the optimum on 744 instances, `CC+` on 420, and the larger of the two on 755.
+The bounds are incomparable. `W` wins when strings are periodic, because a cycle cover lets a
+periodic string close on itself cheaply. `W = CC` on every Greedy counterexample instance, and
+there `W_max` is the optimum while `CC+` stays at `W`.
+
 ## Limits
 
 - **The local search has no guarantee of its own.** The fuzzer finds 5-string instances

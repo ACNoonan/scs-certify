@@ -23,6 +23,7 @@ exact_dp/                 claim: every inequality holds against the exact optimu
 greedy_counterexample/    claim: Greedy exceeds 2x where this pipeline is provably optimal
 dna_shotgun/              claim: within about 1% of the lower bound on shotgun reads
 fuzz/                     claim: adversarial search finds no violation
+cycle_cover/              claim: W and W_max are not the cycle cover bound
   <claim>.rs                the program
   <claim>_RESULTS.txt       its output, deterministic, committed
   <claim>_TIMINGS.txt       wall-clock times from one machine, committed, expected to differ

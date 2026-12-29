@@ -23,6 +23,7 @@ run exact_dp exact_dp
 run dna_shotgun dna_shotgun
 run greedy_counterexample greedy_counterexample
 run fuzz fuzz
+run cycle_cover cycle_cover
 if [ "${1:-}" = "--full" ]; then
     run greedy_counterexample greedy_counterexample_full --full
 fi

@@ -1,0 +1,33 @@
+FORCED-COUNT BOUNDS AGAINST THE CYCLE COVER BOUND
+CC = min cycle cover with self-loops; CC+ = CC + min pairwise overlap. Both are <= OPT.
+
+== 1,000 random instances (same draw as exact_dp) ==
+  W  vs CC :  W < CC on   20   W = CC on  591   W > CC on  389
+  W_max vs CC+: W_max < CC+ on   16   equal on  488   W_max > CC+ on  496
+  mean W_max/OPT 0.9828   mean CC+/OPT 0.8767
+  equals OPT:  W_max on  744   CC+ on  420   max(W_max, CC+) on  755
+  largest W_max - CC+: W=18 W_max=18 CC=2 CC+=2 OPT=18 ["000000000", "111111111"]
+  largest CC+ - W_max: W=11 W_max=11 CC=13 CC+=13 OPT=13 ["bbbabbbbb", "caaa"]
+
+== structured instances ==
+instance                              n       W   W_max      CC     CC+ reference
+greedy counterexample (2,4)          10     150     202     150     150   OPT 202
+greedy counterexample (3,6)          15     336     413     336     336   OPT 413
+greedy counterexample (4,8)          20     596     698     596     596   OPT 698
+greedy counterexample (5,15)         25    1055    1202    1055    1055  OPT 1202
+greedy counterexample (6,21)         30    1608    1796    1608    1608  OPT 1796
+tight pair k=4                        2       6       7       6       7     OPT 7
+tight pair k=8                        2      10      11      10      11    OPT 11
+tight pair k=16                       2      18      19      18      19    OPT 19
+local-search trap k=3                 6      14      15      14      14    OPT 15
+local-search trap k=6                 6      26      27      26      26    OPT 27
+local-search trap k=8                 6      34      35      34      34    OPT 35
+LP-gap family k=2                     4      10      11      10      10    OPT 13
+LP-gap family k=5                     4      16      17      16      16    OPT 22
+LP-gap family k=10                    4      26      27      26      26    OPT 37
+dna shotgun G=100 seed 1000          35      82      83      82      82         -
+dna shotgun G=250 seed 1000          70     226     227     226     226         -
+dna shotgun G=500 seed 1000         120     364     379     357     357         -
+dna shotgun G=1000 seed 1000        180     667     682     651     651         -
+dna shotgun G=2000 seed 1000        320    1421    1426    1413    1413         -
+dna shotgun G=5000 seed 1000        600    3292    3295    3283    3283         -

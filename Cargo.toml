@@ -34,3 +34,7 @@ path = "fuzz/fuzz.rs"
 [[bin]]
 name = "figures"
 path = "figures/figures.rs"
+
+[[bin]]
+name = "cycle_cover"
+path = "cycle_cover/cycle_cover.rs"
