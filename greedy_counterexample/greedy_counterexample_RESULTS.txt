@@ -1,0 +1,12 @@
+GREEDY COUNTEREXAMPLE FAMILY (Chukhin et al., Theorem 4.1)
+columns: n strings, L total length, |V| distinct substrings, UB = the theorem's superstring length,
+W and W_max lower bounds, raw = 2-approximation output, oropt = after trim and Or-Opt, Greedy = adversarial ties.
+OPT lies in [W_max, min(UB, oropt)]. Ratios are against the upper end of that interval, so they are lower bounds on the true ratio.
+
+   (r,P)   n      L     |V|     UB      W  W_max    raw  oropt  Greedy   raw/OPT  oropt/OPT  Greedy/OPT
+   (2,4)  10    699    4959    203    150    202    209    202     333    1.0347     1.0000      1.6485  OPT certified
+   (3,6)  15   1560   15566    415    336    413    423    413     744    1.0242     1.0000      1.8015  OPT certified
+   (4,8)  20   2762   35527    701    596    698    711    698    1318    1.0186     1.0000      1.8883  OPT certified
+  (5,15)  25   5005   89199   1206   1055   1202   1223   1202    2355    1.0175     1.0000      1.9592  OPT certified
+  (6,21)  30   7701  172001   1801   1608   1796   1824   1796    3603    1.0156     1.0000      2.0061  OPT certified
+  (6,40)  30  10893  328371   2447   2178   2442   2489   2442    4971    1.0192     1.0000      2.0356  OPT certified

@@ -1,0 +1,6 @@
+greedy_counterexample: (2,4) 2-approximation + trim + oropt in 5.7 ms
+greedy_counterexample: (3,6) 2-approximation + trim + oropt in 33.9 ms
+greedy_counterexample: (4,8) 2-approximation + trim + oropt in 131.5 ms
+greedy_counterexample: (5,15) 2-approximation + trim + oropt in 1046.9 ms
+greedy_counterexample: (6,21) 2-approximation + trim + oropt in 3648.6 ms
+greedy_counterexample: (6,40) 2-approximation + trim + oropt in 19361.3 ms

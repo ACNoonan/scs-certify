@@ -1,0 +1,19 @@
+EXACT-DP VERIFICATION
+instances checked            1000
+degenerate draws skipped     6
+assertion failures           0
+checked on every instance    W <= W_max <= OPT <= oropt <= trim <= raw <= 2W
+
+lower bounds                 mean/OPT   equal to OPT
+  W      (paper)             0.9671     -
+  W_max  (this repo)         0.9828     744 of 1000
+  W_max > W on               216 of 1000
+
+outputs                      mean/OPT   max/OPT   optimal
+  raw 2-approximation        1.1708     1.7333    155 of 1000
+  trim                       -          1.3636    -
+  oropt(trim)                1.0009     1.0800    975 of 1000
+  Greedy (lex ties)          1.0063     1.3571    891 of 1000
+  min(oropt, oropt(Greedy))  -          1.0400    -
+
+certified optimal without the exact solver (oropt == W_max): 727 of 1000

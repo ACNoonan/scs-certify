@@ -1,0 +1,9 @@
+greedy_counterexample: (2,4) 2-approximation + trim + oropt in 6.7 ms
+greedy_counterexample: (3,6) 2-approximation + trim + oropt in 37.5 ms
+greedy_counterexample: (4,8) 2-approximation + trim + oropt in 269.3 ms
+greedy_counterexample: (5,15) 2-approximation + trim + oropt in 1239.3 ms
+greedy_counterexample: (6,21) 2-approximation + trim + oropt in 4238.9 ms
+greedy_counterexample: (6,40) 2-approximation + trim + oropt in 24245.5 ms
+greedy_counterexample: (8,50) 2-approximation + trim + oropt in 123117.0 ms
+greedy_counterexample: (8,60) 2-approximation + trim + oropt in 164229.0 ms
+greedy_counterexample: (10,60) 2-approximation + trim + oropt in 277072.1 ms

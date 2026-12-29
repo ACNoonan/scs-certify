@@ -1,0 +1,60 @@
+ADVERSARIAL FUZZING AGAINST THE EXACT OPTIMUM (8 threads, fixed seeds)
+Every evaluation also asserts W <= W_max <= OPT <= oropt <= raw <= 2W, and W_comp <= OPT on the bound objective.
+
+== local search: Or-Opt(1..3) ==
+max oropt(trim(2-approx)) / OPT, alphabet {0,1}
+  evaluations   46588
+  worst score   1.4286
+  OPT=14 W=13 W_max=13 W_comp=13 raw=20 (1.4286x) oropt=20 (1.4286x) oropt(Greedy)=14 (1.0000x) min=14 (1.0000x)
+  instance      ["01110110", "110110111", "11100", "111011011", "1111"]
+
+max oropt(trim(2-approx)) / OPT, alphabet {a,b,c}
+  evaluations   45634
+  worst score   1.3889
+  OPT=18 W=18 W_max=18 W_comp=18 raw=30 (1.6667x) oropt=25 (1.3889x) oropt(Greedy)=18 (1.0000x) min=18 (1.0000x)
+  instance      ["acba", "acbb", "acbcbb", "bacbcb", "bcbbac", "cbacccb", "cbbacb", "cbcbba", "cccbac"]
+
+max min(oropt(trim), oropt(Greedy)) / OPT, alphabet {0,1}
+  evaluations   46621
+  worst score   1.3636
+  OPT=22 W=22 W_max=22 W_comp=22 raw=37 (1.6818x) oropt=30 (1.3636x) oropt(Greedy)=30 (1.3636x) min=30 (1.3636x)
+  instance      ["0001011", "000110010111", "0010111000110", "001100101110", "0101110001100", "01011101", "11100011001"]
+
+max min(oropt(trim), oropt(Greedy)) / OPT, alphabet {a,b,c}
+  evaluations   46620
+  worst score   1.3889
+  OPT=18 W=18 W_max=18 W_comp=18 raw=31 (1.7222x) oropt=25 (1.3889x) oropt(Greedy)=25 (1.3889x) min=25 (1.3889x)
+  instance      ["bccccbc", "cbccca", "ccbccccccc", "ccccbccccc", "cccccccbccc"]
+
+min W_comp / OPT, alphabet {0,1}
+  evaluations   46551
+  worst score   0.6538
+  OPT=26 W=17 W_max=17 W_comp=17 raw=32 (1.2308x) oropt=26 (1.0000x) oropt(Greedy)=27 (1.0385x) min=26 (1.0000x)
+  instance      ["00100", "01000", "0110", "011111111", "100010", "111101111111", "11111110111"]
+
+== local search: Or-Opt+ (Or-Opt, pair swap, segment reversal) ==
+max oropt+(trim(2-approx)) / OPT, alphabet {0,1}
+  evaluations   54330
+  worst score   1.3478
+  OPT=23 W=22 W_max=23 W_comp=23 raw=36 (1.5652x) oropt=31 (1.3478x) oropt(Greedy)=23 (1.0000x) min=23 (1.0000x)
+  instance      ["000101", "010111101", "0111101010", "1011111", "11101010111", "11110010", "11110101011"]
+
+max oropt+(trim(2-approx)) / OPT, alphabet {a,b,c}
+  evaluations   54382
+  worst score   1.4000
+  OPT=15 W=15 W_max=15 W_comp=15 raw=23 (1.5333x) oropt=21 (1.4000x) oropt(Greedy)=15 (1.0000x) min=15 (1.0000x)
+  instance      ["acac", "acb", "accbb", "bbac", "cacccc", "ccbba", "ccccacc"]
+
+max min(oropt+(trim), oropt+(Greedy)) / OPT, alphabet {0,1}
+  evaluations   54315
+  worst score   1.3333
+  OPT=15 W=14 W_max=15 W_comp=15 raw=24 (1.6000x) oropt=20 (1.3333x) oropt(Greedy)=20 (1.3333x) min=20 (1.3333x)
+  instance      ["01110", "10110", "110111111", "111011111", "1111011", "1111101"]
+
+max min(oropt+(trim), oropt+(Greedy)) / OPT, alphabet {a,b,c}
+  evaluations   54379
+  worst score   1.3684
+  OPT=19 W=18 W_max=19 W_comp=19 raw=27 (1.4211x) oropt=26 (1.3684x) oropt(Greedy)=26 (1.3684x) min=26 (1.3684x)
+  instance      ["aaaaaaabca", "aaaaaabcaa", "aaabcaaaa", "aabcaaaaa", "abcaaaaaa", "bcaaaaaaa", "caac", "ccaaabca"]
+
+total evaluations 449420, assertion failures 0

@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="scs-fig" viewBox="0 0 760 190" role="img" aria-label="Lower bounds, optimum and outputs on one counterexample instance"><style>svg.scs-fig text{font-family:'JetBrains Mono',ui-monospace,Menlo,monospace;font-size:12px;fill:#52514e}svg.scs-fig text.k{fill:#0b0b0b}svg.scs-fig text.b{fill:#0b0b0b;font-weight:600}svg.scs-fig .grid{stroke:#e6e5e0;stroke-width:1}svg.scs-fig .ref{stroke:#0b0b0b;stroke-width:1;stroke-dasharray:4 3}</style>
+<rect x="64.4" y="90" width="511.6" height="12" fill="#2a78d6" opacity="0.13"/>
+<line x1="30" x2="730" y1="96" y2="96" stroke="#111111" stroke-width="1"/>
+<line x1="64.4" x2="64.4" y1="96" y2="66" stroke="#8c8a84" stroke-width="1.5"/>
+<circle cx="64.4" cy="96" r="4.5" fill="#8c8a84" stroke="#fff" stroke-width="2"/>
+<text x="64.4" y="60.0" text-anchor="start" class="b" style="fill:#0b0b0b">W  1608</text>
+<line x1="124.2" x2="124.2" y1="96" y2="126" stroke="#2a78d6" stroke-width="1.5"/>
+<circle cx="124.2" cy="96" r="4.5" fill="#2a78d6" stroke="#fff" stroke-width="2"/>
+<text x="124.2" y="140.0" text-anchor="middle" class="b" style="fill:#2a78d6">W_max = OPT = output  1796</text>
+<line x1="133.1" x2="133.1" y1="96" y2="66" stroke="#8c8a84" stroke-width="1.5"/>
+<circle cx="133.1" cy="96" r="4.5" fill="#8c8a84" stroke="#fff" stroke-width="2"/>
+<text x="195.1" y="60.0" text-anchor="middle" class="b" style="fill:#0b0b0b">raw 2-approx  1824</text>
+<line x1="576.0" x2="576.0" y1="96" y2="126" stroke="#8c8a84" stroke-width="1.5"/>
+<circle cx="576.0" cy="96" r="4.5" fill="#8c8a84" stroke="#fff" stroke-width="2"/>
+<text x="576.0" y="140.0" text-anchor="middle" class="b" style="fill:#0b0b0b">2W  3216</text>
+<line x1="699.1" x2="699.1" y1="96" y2="66" stroke="#eb6834" stroke-width="1.5"/>
+<circle cx="699.1" cy="96" r="4.5" fill="#eb6834" stroke="#fff" stroke-width="2"/>
+<text x="699.1" y="60.0" text-anchor="end" class="b" style="fill:#eb6834">Greedy  3603</text>
+<text x="374.5" y="82.0" text-anchor="middle" class="">the paper's guarantee allows anything in this band</text>
+<text x="30.0" y="178.0" text-anchor="start" class="">length in characters, instance (6,21)</text>
+</svg>

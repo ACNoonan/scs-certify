@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="scs-fig" viewBox="0 0 760 176" role="img" aria-label="Share of small instances solved optimally"><style>svg.scs-fig text{font-family:'JetBrains Mono',ui-monospace,Menlo,monospace;font-size:12px;fill:#52514e}svg.scs-fig text.k{fill:#0b0b0b}svg.scs-fig text.b{fill:#0b0b0b;font-weight:600}svg.scs-fig .grid{stroke:#e6e5e0;stroke-width:1}svg.scs-fig .ref{stroke:#0b0b0b;stroke-width:1;stroke-dasharray:4 3}</style>
+<text x="190.0" y="29.0" text-anchor="end" class="k">2-approximation, raw</text>
+<rect x="200" y="14" width="400" height="22" fill="#f1f0ec"/>
+<rect x="200" y="14" width="62.0" height="22" fill="#8c8a84"/>
+<text x="610.0" y="29.0" text-anchor="start" class="b">15.5%</text>
+<text x="666.0" y="29.0" text-anchor="start" class="">optimal</text>
+<text x="190.0" y="63.0" text-anchor="end" class="k">Greedy</text>
+<rect x="200" y="48" width="400" height="22" fill="#f1f0ec"/>
+<rect x="200" y="48" width="356.4" height="22" fill="#eb6834"/>
+<text x="610.0" y="63.0" text-anchor="start" class="b">89.1%</text>
+<text x="666.0" y="63.0" text-anchor="start" class="">optimal</text>
+<text x="190.0" y="97.0" text-anchor="end" class="k">after trim + Or-Opt</text>
+<rect x="200" y="82" width="400" height="22" fill="#f1f0ec"/>
+<rect x="200" y="82" width="390.0" height="22" fill="#2a78d6"/>
+<text x="610.0" y="97.0" text-anchor="start" class="b">97.5%</text>
+<text x="666.0" y="97.0" text-anchor="start" class="">optimal</text>
+<text x="190.0" y="131.0" text-anchor="end" class="k">... and proven optimal</text>
+<rect x="200" y="116" width="400" height="22" fill="#f1f0ec"/>
+<rect x="200" y="116" width="290.8" height="22" fill="#111111"/>
+<text x="610.0" y="131.0" text-anchor="start" class="b">72.7%</text>
+<text x="666.0" y="131.0" text-anchor="start" class="">certified by W_max alone</text>
+<text x="200.0" y="168.0" text-anchor="start" class="">1000 instances, optimum from an exact solver</text>
+</svg>

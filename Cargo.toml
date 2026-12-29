@@ -1,0 +1,36 @@
+[package]
+name = "scs2approx"
+version = "0.1.0"
+edition = "2021"
+description = "A polynomial-time 2-approximation for Shortest Common Superstring, with a per-instance lower-bound certificate"
+license = "MIT"
+readme = "README.md"
+
+[lib]
+name = "scs2approx"
+path = "src/lib.rs"
+
+[profile.release]
+opt-level = 3
+debug-assertions = false
+
+# One binary per claim. Each lives beside its committed *_RESULTS.txt.
+[[bin]]
+name = "exact_dp"
+path = "exact_dp/exact_dp.rs"
+
+[[bin]]
+name = "greedy_counterexample"
+path = "greedy_counterexample/greedy_counterexample.rs"
+
+[[bin]]
+name = "dna_shotgun"
+path = "dna_shotgun/dna_shotgun.rs"
+
+[[bin]]
+name = "fuzz"
+path = "fuzz/fuzz.rs"
+
+[[bin]]
+name = "figures"
+path = "figures/figures.rs"

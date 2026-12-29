@@ -1,0 +1,11 @@
+REPEAT-RICH DNA SHOTGUN READS (mean of 5 seeds per row)
+columns: G genome length, n reads, r read length, L total read length, |V| distinct substrings,
+then each output length divided by the lower bound W_max.
+
+     G    n   r       L      |V|  W/W_max  raw/W_max  trim/W_max  oropt/W_max   Gr/W_max
+   100   35  16     470      644   0.9354     1.1264      1.0350       1.0350     1.0510
+   250   70  20    1192     2316   0.9755     1.0594      1.0444       1.0289     1.0717
+   500  120  24    2606     6580   0.9843     1.0457      1.0261       1.0179     1.0058
+  1000  180  28    3987    11415   0.9953     1.0307      1.0023       1.0023     1.0023
+  2000  320  30    7404    24470   0.9954     1.0169      1.0119       1.0086     1.0172
+  5000  600  32   14093    58999   0.9996     1.0080      1.0038       1.0034     1.0066
