@@ -2,12 +2,12 @@ FORCED-COUNT BOUNDS AGAINST THE CYCLE COVER BOUND
 CC = min cycle cover with self-loops; CC+ = CC + min pairwise overlap. Both are <= OPT.
 
 == 1,000 random instances (same draw as exact_dp) ==
-  W  vs CC :  W < CC on   20   W = CC on  591   W > CC on  389
-  W_max vs CC+: W_max < CC+ on   16   equal on  488   W_max > CC+ on  496
-  mean W_max/OPT 0.9828   mean CC+/OPT 0.8767
-  equals OPT:  W_max on  744   CC+ on  420   max(W_max, CC+) on  755
-  largest W_max - CC+: W=18 W_max=18 CC=2 CC+=2 OPT=18 ["000000000", "111111111"]
-  largest CC+ - W_max: W=11 W_max=11 CC=13 CC+=13 OPT=13 ["bbbabbbbb", "caaa"]
+  W  vs CC :  W < CC on    0   W = CC on  423   W > CC on  577
+  W_max vs CC+: W_max < CC+ on    0   equal on  340   W_max > CC+ on  660
+  mean W_max/OPT 0.9828   mean CC+/OPT 0.8276
+  equals OPT:  W_max on  744   CC+ on  305   max(W_max, CC+) on  744
+  largest W_max - CC+: W=34 W_max=34 CC=12 CC+=12 OPT=36 ["CACACAC", "GAGAGAGAG", "GGGGGGGGG", "TCTTT", "TTTAT", "TTTTTTTT"]
+  largest CC+ - W_max: W=37 W_max=37 CC=37 CC+=37 OPT=37 ["aabcc", "acabab", "acbb", "acccb", "babccacbc", "bcbcbccc", "cbbccb", "cbcba"]
 
 == structured instances ==
 instance                              n       W   W_max      CC     CC+ reference

@@ -1,5 +1,5 @@
 //! Claim: the forced-count bounds are not the classical cycle cover bound.
-//! W and CC are incomparable, and W_max exceeds CC+ on most instances.
+//! W is never below CC here, and W_max is never below CC+ and exceeds it on most instances.
 //!
 //! CC  = minimum weight of a cycle cover of the prefix graph, with self-loops
 //!       (a string s may close on itself at a cost of its least period).
@@ -12,7 +12,7 @@ use scs2approx::exact::solve_exact_dp;
 use scs2approx::instances::{counterexample_instance, dna_shotgun_reads, random_instance};
 use scs2approx::rng::Rng;
 use scs2approx::solver::solve_scs_2approx;
-use scs2approx::strings::{least_period, overlap, preprocess};
+use scs2approx::strings::{overlap, preprocess};
 
 /// Minimum-cost assignment (Hungarian algorithm, O(n^3)).
 fn assignment(cost: &[Vec<i64>]) -> i64 {
@@ -75,7 +75,10 @@ fn cycle_cover(s: &[Vec<u8>]) -> (usize, usize) {
     for i in 0..n {
         for j in 0..n {
             if i == j {
-                cost[i][j] = least_period(&s[i]) as i64;
+                // Self-loop: the string minus its longest proper border.
+                let w = &s[i];
+                let border = (1..w.len()).rev().find(|&k| w[w.len() - k..] == w[..k]).unwrap_or(0);
+                cost[i][j] = (w.len() - border) as i64;
             } else {
                 let ov = overlap(&s[i], &s[j]);
                 min_ov = min_ov.min(ov);
