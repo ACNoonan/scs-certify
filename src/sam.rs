@@ -325,6 +325,370 @@ pub fn build_sam_model(req: &[Vec<u8>]) -> SamModel {
 }
 
 impl SamModel {
+    /// Applies the exact OpenAI Section 2 period rule in place on the already-built
+    /// Generalized Suffix Automaton using the prefix/suffix overlap-support restriction
+    /// (`O(L)` memory, zero `O(L^2)` substring enumeration).
+    ///
+    /// By Theorem 4.1 & 4.2 of the overlap-support reduction, `m(w)` is constant across
+    /// every string in a SAM equivalence class even with the full period rule, `u(w)` is
+    /// supported only on prefix states (`pref_parent[v] != NONE`), `d(w)` is constant across
+    /// each SAM state, and every active period rule `(A, v, w, k)` lives on overlap states
+    /// `O = P ∩ Q`. The blocking sums follow the exact telescoping identity
+    /// `m(x) - B_A(x; m) = D_A(x) + T_A(x)`.
+    ///
+    /// After this call, `self.bounds.w_sam_1 == W` and `self.bounds.w_sam == W_max` match
+    /// the exact full-vocabulary OpenAI forced counts bit-for-bit, and `self.solve_euler`
+    /// extracts the Euler tour of the strengthened degree-balanced multigraph `G(m)`.
+    /// Returns `true` if `w_sam` or `w_sam_1` strictly increased.
+    pub fn apply_period_rule(&mut self, req: &[Vec<u8>]) -> bool {
+        let n_st = self.states.len();
+        if req.is_empty() || n_st <= 1 {
+            return false;
+        }
+        let old_w1 = self.bounds.w_sam_1;
+        let old_wmax = self.bounds.w_sam;
+        let max_len = req.iter().map(|s| s.len()).max().unwrap_or(0);
+        if max_len < 2 {
+            return false;
+        }
+
+        // 1. Mark suffix states `in_q` by walking `link` from every required-string state.
+        let mut in_q = vec![false; n_st];
+        for v in 1..n_st {
+            if self.states[v].is_req {
+                let mut cur = v as i32;
+                while cur > 0 && !in_q[cur as usize] {
+                    in_q[cur as usize] = true;
+                    cur = self.states[cur as usize].link;
+                }
+            }
+        }
+
+        // 2. Map every prefix state `v` to a representative required string `src_req[v]`
+        //    so `w_1(v) == &req[src_req[v]][..states[v].len]` in O(1) without allocating strings.
+        let mut src_req = vec![NONE_U32; n_st];
+        for (sid, s) in req.iter().enumerate() {
+            let mut cur = 0usize;
+            for (step_idx, &b) in s.iter().enumerate() {
+                cur = self.states[cur].get(b).expect("SAM missing prefix byte") as usize;
+                debug_assert_eq!(self.states[cur].len as usize, step_idx + 1);
+                if src_req[cur] == NONE_U32 {
+                    src_req[cur] = sid as u32;
+                }
+            }
+        }
+
+        let mut is_overlap = vec![false; n_st];
+        let mut n_overlaps = 0usize;
+        for v in 1..n_st {
+            if in_q[v] && src_req[v] != NONE_U32 {
+                is_overlap[v] = true;
+                n_overlaps += 1;
+            }
+        }
+        if n_overlaps == 0 {
+            return false;
+        }
+
+        // 3. Bucket-sort SAM states by `len` ascending in O(n_st + max_len).
+        let mut cnt = vec![0usize; max_len + 1];
+        for st in &self.states {
+            cnt[st.len as usize] += 1;
+        }
+        for l in 1..=max_len {
+            cnt[l] += cnt[l - 1];
+        }
+        let mut order = vec![0u32; n_st];
+        for (v, st) in self.states.iter().enumerate() {
+            let l = st.len as usize;
+            cnt[l] -= 1;
+            order[cnt[l]] = v as u32;
+        }
+
+        // Helper: fused exact (D_A(x) - d(x)) + T_A(x), aborting as soon as running sum >= limit.
+        // The mu0 == 0 walk starts directly at v_x and accumulates both d_sam along A[0..n) and
+        // off-path u_sam in a single pass. Subsequent mu0 = 1..=min(max_len - 1 - x_len, p - 1)
+        // walks break early whenever A[-mu0 : x_len) leaves V (by substring closure of V).
+        #[inline]
+        fn eval_da_tail_plus_ta(
+            states: &[SamState],
+            u_sam: &[u64],
+            d_sam: &[u64],
+            v_x: usize,
+            x_len: usize,
+            pat: &[u8],
+            max_len: usize,
+            limit: u64,
+        ) -> Option<u64> {
+            let p = pat.len();
+            let mut sum = 0u64;
+
+            // Fused pass: mu0 == 0 (D_A tail + T_A^(r=0)) starting directly at v_x.
+            {
+                let mut cur = v_x;
+                let mut lpref = x_len;
+                let mut rpos = x_len % p;
+                while lpref < max_len {
+                    let expected = pat[rpos];
+                    let mult = 1u64 + ((lpref - x_len) / p) as u64;
+                    let target_len = (lpref + 1) as u32;
+                    let mut next_on_path = NONE_U32;
+                    for &(ch, nxt) in &states[cur].next {
+                        if ch == expected {
+                            next_on_path = nxt;
+                        } else {
+                            let nu = u_sam[nxt as usize];
+                            if nu > 0 && states[nxt as usize].len == target_len {
+                                sum = sum.saturating_add(mult.saturating_mul(nu));
+                                if sum >= limit {
+                                    return None;
+                                }
+                            }
+                        }
+                    }
+                    if next_on_path == NONE_U32 {
+                        break;
+                    }
+                    cur = next_on_path as usize;
+                    let dv = d_sam[cur];
+                    if dv > 0 {
+                        sum = sum.saturating_add(dv);
+                        if sum >= limit {
+                            return None;
+                        }
+                    }
+                    lpref += 1;
+                    rpos += 1;
+                    if rpos == p {
+                        rpos = 0;
+                    }
+                }
+            }
+
+            if x_len >= max_len || p <= 1 {
+                return Some(sum);
+            }
+            let max_mu = (max_len - 1 - x_len).min(p - 1);
+            for mu0 in 1..=max_mu {
+                let min_lpref = x_len + mu0;
+                let mut cur = 0usize;
+                let mut lpref = 0usize;
+                let mut rpos = p - mu0;
+                while lpref < max_len {
+                    let expected = pat[rpos];
+                    let mut next_on_path = NONE_U32;
+                    if lpref >= min_lpref {
+                        let mult = 1u64 + ((lpref - min_lpref) / p) as u64;
+                        let target_len = (lpref + 1) as u32;
+                        for &(ch, nxt) in &states[cur].next {
+                            if ch == expected {
+                                next_on_path = nxt;
+                            } else {
+                                let nu = u_sam[nxt as usize];
+                                if nu > 0 && states[nxt as usize].len == target_len {
+                                    sum = sum.saturating_add(mult.saturating_mul(nu));
+                                    if sum >= limit {
+                                        return None;
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(nxt) = states[cur].get(expected) {
+                        next_on_path = nxt;
+                    }
+                    if next_on_path == NONE_U32 {
+                        break;
+                    }
+                    cur = next_on_path as usize;
+                    lpref += 1;
+                    rpos += 1;
+                    if rpos == p {
+                        rpos = 0;
+                    }
+                }
+                // If A[-mu0 : x_len) is not in V, then for every mu0' > mu0 the word
+                // A[-mu0' : x_len) contains A[-mu0 : x_len) as a suffix and is also not in V.
+                if lpref < min_lpref {
+                    break;
+                }
+            }
+            Some(sum)
+        }
+
+        // 4. Bottom-up forced counts with exact period rule on overlap states.
+        //    Store pending triggers in a flat intrusive linked-list pool (0 per-state heap allocs).
+        let mut m_sam = vec![0u64; n_st];
+        let mut left_sum = vec![0u64; n_st];
+        let mut right_sum = vec![0u64; n_st];
+        let mut u_sam = vec![0u64; n_st];
+        let mut d_sam = vec![0u64; n_st];
+        let mut trig_head = vec![NONE_U32; n_st];
+        let mut trig_pool: Vec<(u32, u32, u32)> = Vec::new(); // (p_state, k, next_idx)
+
+        let mut pi = vec![0usize; max_len + 1];
+        let mut prefix_states = vec![0u32; max_len + 1];
+        let mut trigs_buf: Vec<(u32, u32)> = Vec::new();
+        let mut best_k_buf: Vec<(u32, u32)> = Vec::new();
+
+        for &v_u32 in order.iter().rev() {
+            let v = v_u32 as usize;
+            if v == 0 {
+                continue;
+            }
+            let length = self.states[v].len as usize;
+            let mut r_sum = 0u64;
+            for &(_, dst) in &self.states[v].next {
+                r_sum += m_sam[dst as usize];
+            }
+            right_sum[v] = r_sum;
+
+            let mut val = left_sum[v].max(r_sum);
+            if self.states[v].is_req && val < 1 {
+                val = 1;
+            }
+
+            if is_overlap[v] && trig_head[v] != NONE_U32 {
+                trigs_buf.clear();
+                let mut cur_t = trig_head[v];
+                while cur_t != NONE_U32 {
+                    let (ps, k, nxt) = trig_pool[cur_t as usize];
+                    trigs_buf.push((ps, k));
+                    cur_t = nxt;
+                }
+                trigs_buf.sort_unstable();
+                best_k_buf.clear();
+                for &(p_state, k) in &trigs_buf {
+                    if let Some(last) = best_k_buf.last_mut() {
+                        if last.0 == p_state {
+                            if k > last.1 {
+                                last.1 = k;
+                            }
+                            continue;
+                        }
+                    }
+                    best_k_buf.push((p_state, k));
+                }
+                for &(p_state, k) in &best_k_buf {
+                    // Since every emitted rule originates from a source v_src with d(v_src) >= 1,
+                    // D_A(v) - d(v) >= 1 always, so the rule bound is at most r_sum + k.
+                    if r_sum + (k as u64) <= val {
+                        continue;
+                    }
+                    let max_possible = r_sum + (k as u64) + 1;
+                    let limit = max_possible - val;
+                    let p_len = self.states[p_state as usize].len as usize;
+                    let pat = &req[src_req[p_state as usize] as usize][..p_len];
+                    if let Some(blocked_surplus) = eval_da_tail_plus_ta(
+                        &self.states,
+                        &u_sam,
+                        &d_sam,
+                        v,
+                        length,
+                        pat,
+                        max_len,
+                        limit,
+                    ) {
+                        let cand = max_possible - blocked_surplus;
+                        if cand > val {
+                            val = cand;
+                        }
+                    }
+                }
+            }
+
+            m_sam[v] = val;
+            u_sam[v] = val - left_sum[v];
+            d_sam[v] = val - r_sum;
+            let lk = self.states[v].link;
+            if lk > 0 {
+                left_sum[lk as usize] += val;
+            }
+
+            // By the Shift Lemma (Lemma 3.1), any triggered rule from v with u(v) == 0 or
+            // d(v) == 0 is already dominated by lambda(w) or rho(w) at target w. Hence only
+            // overlap states with BOTH u(v) > 0 and d(v) > 0 can emit binding period rules,
+            // and for every such state d(v) > 0 guarantees D_A(v) + T_A(v) >= d(v) > 0 in O(1).
+            if is_overlap[v] && length >= 2 && u_sam[v] > 0 && d_sam[v] > 0 {
+                let wb = &req[src_req[v] as usize][..length];
+                pi[0] = 0;
+                let mut j = 0usize;
+                for i in 1..length {
+                    while j > 0 && wb[i] != wb[j] {
+                        j = pi[j - 1];
+                    }
+                    if wb[i] == wb[j] {
+                        j += 1;
+                    }
+                    pi[i] = j;
+                }
+                if pi[length - 1] > 0 {
+                    let mut cur = 0u32;
+                    prefix_states[0] = 0;
+                    for i in 0..length {
+                        cur = self.states[cur as usize].get(wb[i]).unwrap();
+                        prefix_states[i + 1] = cur;
+                    }
+                    let mut b = pi[length - 1];
+                    while b > 0 {
+                        let p = length - b;
+                        let q = p - pi[p - 1];
+                        // Primitive periods dominate all integer multiples (Lemma 7.5).
+                        if p % q == 0 && q < p {
+                            b = pi[b - 1];
+                            continue;
+                        }
+                        let p_state = prefix_states[p];
+                        let mut k = 1usize;
+                        while k * p < length {
+                            let tw = prefix_states[length - k * p] as usize;
+                            debug_assert!(is_overlap[tw]);
+                            let idx = trig_pool.len() as u32;
+                            trig_pool.push((p_state, k as u32, trig_head[tw]));
+                            trig_head[tw] = idx;
+                            k += 1;
+                        }
+                        b = pi[b - 1];
+                    }
+                }
+            }
+        }
+
+        // 5. Recompute exact W and W_max via the length difference array.
+        let mut diff = vec![0i128; max_len + 2];
+        for v in 1..n_st {
+            let lo = (self.states[self.states[v].link as usize].len + 1) as usize;
+            let hi = self.states[v].len as usize;
+            let mv = m_sam[v] as i128;
+            if mv > 0 {
+                diff[lo] += mv;
+                diff[hi + 1] -= mv;
+            }
+        }
+        let mut cur = 0i128;
+        let mut w_1 = 0usize;
+        let mut w_max = 0usize;
+        for l in 1..=max_len {
+            cur += diff[l];
+            if cur > 0 {
+                let s_l = cur as usize;
+                if l == 1 {
+                    w_1 = s_l;
+                }
+                let cand = (l - 1) + s_l;
+                if cand > w_max {
+                    w_max = cand;
+                }
+            }
+        }
+
+        self.m_sam = m_sam;
+        self.left_sum = left_sum;
+        self.right_sum = right_sum;
+        self.bounds.w_sam_1 = w_1;
+        self.bounds.w_sam = w_max;
+        w_max > old_wmax || w_1 > old_w1
+    }
+
     /// Extracts a superstring in O(L) time and O(L) memory from the exact balanced base
     /// multigraph `G(m_0)` compressed onto the Generalized Suffix Automaton states:
     ///   - up-edges `pref_parent[v] -> v` with multiplicity `u_0(v) = m_sam[v] - left_sum[v]`,

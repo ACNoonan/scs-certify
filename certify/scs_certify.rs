@@ -288,7 +288,7 @@ fn certify_reads(
         // Stage 1: Compact-first O(L) fast path — build SAM once, compute W_sam and extract
         // the O(L) balanced-SAM Eulerian tour directly on G(m_0) without building an extra
         // Aho-Corasick trie. Returns immediately whenever |T| == W_sam (0.000% optimal).
-        let sam_model = build_sam_model(&req);
+        let mut sam_model = build_sam_model(&req);
         let sam = sam_model.bounds;
         mode = "compact_fast_path";
         v_or_sam_size = sam.n_states;
@@ -298,10 +298,34 @@ fn certify_reads(
         lb_source = "W_sam";
 
         let euler = sam_model.solve_euler(&req);
-        drop(sam_model);
         best_s = euler.superstring;
         let mut best_ord = euler.order;
         winner = "euler_sam";
+
+        // Stage 1b: If a gap remains, apply the exact OpenAI Section 2 period rule in place
+        // on the already-built O(L) SAM, yielding exact W and W_max without O(L^2) memory.
+        // If the period rule tightens the counts and a gap still remains, re-extract the
+        // Euler tour on the strengthened balanced multigraph G(m).
+        if best_s.len() > lb {
+            let raised = sam_model.apply_period_rule(&req);
+            if sam_model.bounds.w_sam_1 > w {
+                w = sam_model.bounds.w_sam_1;
+            }
+            w_max = Some(sam_model.bounds.w_sam);
+            if sam_model.bounds.w_sam > lb {
+                lb = sam_model.bounds.w_sam;
+                lb_source = "W_max";
+            }
+            if raised && best_s.len() > lb {
+                let euler_p = sam_model.solve_euler(&req);
+                if euler_p.superstring.len() < best_s.len() {
+                    best_s = euler_p.superstring;
+                    best_ord = euler_p.order;
+                    winner = "euler_sam_period";
+                }
+            }
+        }
+        drop(sam_model);
 
         // Stage 2: O(L) Aho-Corasick Greedy + cyclic rotation ONLY if a gap remains.
         if best_s.len() > lb {
@@ -420,7 +444,7 @@ fn certify_reads(
 
     // Stage 6b: Escalate to full-trie exact 2-approx + W_max + W_comp ONLY if a gap still remains
     // and the instance fits within the full-trie budget.
-    if best_s.len() > lb && allow_full_trie && w_max.is_none() {
+    if best_s.len() > lb && allow_full_trie && len_2a.is_none() {
         let res = solve_scs_2approx(&req);
         mode = "full_2approx_escalated";
         v_or_sam_size = res.v_size;

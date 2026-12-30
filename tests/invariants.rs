@@ -480,3 +480,101 @@ fn sam_euler_and_equal_len_fastpath_invariants() {
     let mc_skip = scs2approx::multicut::solve_m0_multicut_preprocessed(&req_k, 10, Some(euler_k.superstring.len()));
     assert!(mc_skip.ap_open_lb <= euler_k.superstring.len());
 }
+
+#[test]
+fn sam_period_rule_matches_exact_vocab_and_dp() {
+    use scs2approx::counts::compute_forced_counts;
+    use scs2approx::linear::{preprocess_linear, verify_all_contained_linear};
+    use scs2approx::sam::build_sam_model;
+    use scs2approx::vocab::Vocab;
+
+    // Example where non-least primitive period fires: {"aabaa", "baaab"} -> W=6, OPT=7.
+    let ex = inst(&["aabaa", "baaab"]);
+    let req_ex = preprocess_linear(&ex);
+    let fc_ex = compute_forced_counts(&Vocab::build(&req_ex));
+    let mut sam_ex = build_sam_model(&req_ex);
+    assert!(sam_ex.bounds.w_sam_1 < fc_ex.w_bound);
+    let raised = sam_ex.apply_period_rule(&req_ex);
+    assert!(raised);
+    assert_eq!(sam_ex.bounds.w_sam_1, fc_ex.w_bound);
+    assert_eq!(sam_ex.bounds.w_sam, fc_ex.w_max);
+    assert_eq!(sam_ex.bounds.w_sam_1, 6);
+
+    // Exhaustive differential fuzz: 3,000 random binary/ternary/DNA + periodic instances.
+    // Must match O(L^2) full-vocabulary OpenAI W and W_max BIT-FOR-BIT and satisfy <= OPT.
+    let mut rng = Rng::new(2029);
+    let mut checked = 0usize;
+    let mut period_fired = 0usize;
+    while checked < 3000 {
+        let mode = checked % 4;
+        let s = if mode == 3 {
+            // Periodic/tandem biased binary instance to trigger period rules frequently
+            let n = 2 + rng.gen_range(6);
+            let mut v = Vec::with_capacity(n);
+            let motifs = [&b"01"[..], &b"001"[..], &b"010"[..], &b"0001"[..]];
+            let m = motifs[rng.gen_range(motifs.len())];
+            for _ in 0..n {
+                let mut w = Vec::new();
+                if rng.gen_range(2) == 0 {
+                    w.push(b'0' + (rng.gen_range(2) as u8));
+                }
+                let reps = 1 + rng.gen_range(3);
+                for _ in 0..reps {
+                    w.extend_from_slice(m);
+                }
+                let cut = rng.gen_range(m.len());
+                w.extend_from_slice(&m[..cut]);
+                if rng.gen_range(2) == 0 {
+                    w.push(b'0' + (rng.gen_range(2) as u8));
+                }
+                v.push(w);
+            }
+            v
+        } else {
+            let alpha: &[u8] = [&b"01"[..], &b"abc"[..], &b"ACGT"[..]][mode];
+            random_instance(&mut rng, alpha, 2, 9, 2, 10)
+        };
+        let req = preprocess_linear(&s);
+        if req.len() < 2 {
+            continue;
+        }
+        checked += 1;
+        let vocab = Vocab::build(&req);
+        let fc = compute_forced_counts(&vocab);
+        let mut sam = build_sam_model(&req);
+        let w_before = sam.bounds.w_sam;
+        let raised = sam.apply_period_rule(&req);
+        if raised {
+            period_fired += 1;
+        }
+        assert_eq!(
+            sam.bounds.w_sam_1, fc.w_bound,
+            "W mismatch on req={:?}: sam={} vocab={}",
+            req, sam.bounds.w_sam_1, fc.w_bound
+        );
+        assert_eq!(
+            sam.bounds.w_sam, fc.w_max,
+            "W_max mismatch on req={:?}: sam={} vocab={}",
+            req, sam.bounds.w_sam, fc.w_max
+        );
+        assert!(sam.bounds.w_sam >= w_before);
+        if req.len() <= 10 {
+            let opt = solve_exact_dp(&req);
+            assert!(
+                sam.bounds.w_sam <= opt,
+                "W_max ({}) > OPT ({}) on {:?}",
+                sam.bounds.w_sam, opt, req
+            );
+        }
+        if raised {
+            let e = sam.solve_euler(&req);
+            assert_eq!(e.total_up_edges, sam.bounds.w_sam_1);
+            assert!(verify_all_contained_linear(&e.superstring, &s).is_ok());
+        }
+    }
+    assert!(
+        period_fired >= 50,
+        "Expected period rule to fire frequently in fuzz, fired only {} times",
+        period_fired
+    );
+}
