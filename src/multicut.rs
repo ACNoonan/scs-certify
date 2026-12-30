@@ -391,12 +391,17 @@ pub fn local_search_order(
 
 /// Exact O(n^3) Hungarian / Jonker-Volgenant minimum-cost assignment for `M_0`.
 /// Cost `c[i][j] = |req[i]| - ov[i][j]` (self-loops allowed when `allow_self_loops == true`,
-/// else diagonal penalized to INF).
-/// Verifies dual feasibility and complementary slackness (exact optimality certificate!).
+/// else diagonal penalized to INF). Requires `req` to be substring-free and `ov.len() == n * n`.
+/// Returns `(vec![], i64::MAX)` when `n == 1 && !allow_self_loops` (infeasible).
+/// Unconditionally verifies exact integer dual feasibility and complementary slackness.
 pub fn solve_min_cycle_cover(req: &[Vec<u8>], ov: &[u32], allow_self_loops: bool) -> (Vec<usize>, i64) {
     let n = req.len();
+    assert_eq!(ov.len(), n * n, "ov matrix size mismatch");
     if n == 0 {
         return (vec![], 0);
+    }
+    if n == 1 && !allow_self_loops {
+        return (vec![], i64::MAX);
     }
     const BIG: i64 = 1_000_000_000_000;
     let cost = |i: usize, j: usize| -> i64 {
@@ -464,23 +469,41 @@ pub fn solve_min_cycle_cover(req: &[Vec<u8>], ov: &[u32], allow_self_loops: bool
         assign[p[j] - 1] = j - 1;
     }
 
-    // Zero-trust dual optimality check: u[i+1] + v[j+1] <= cost(i, j), equality on assignment
+    // Unconditional exact integer dual optimality check:
+    // u[i+1] + v[j+1] <= cost(i, j) on all allowed edges, equality on assignment.
     let mut total_cost = 0i64;
     let mut dual_sum = 0i64;
     for i in 0..n {
         total_cost += cost(i, assign[i]);
         dual_sum += u[i + 1] + v[i + 1];
-        debug_assert_eq!(u[i + 1] + v[assign[i] + 1], cost(i, assign[i]));
+        assert_eq!(
+            u[i + 1] + v[assign[i] + 1],
+            cost(i, assign[i]),
+            "Hungarian complementary slackness failed at row {}",
+            i
+        );
+        for j in 0..n {
+            if allow_self_loops || i != j {
+                assert!(
+                    u[i + 1] + v[j + 1] <= cost(i, j),
+                    "Hungarian dual infeasible at ({}, {})",
+                    i,
+                    j
+                );
+            }
+        }
     }
     assert_eq!(total_cost, dual_sum, "Hungarian primal != dual optimality check failed!");
     (assign, total_cost)
 }
 
-/// Exact O(n^3) open-path assignment lower bound `AP_open(S) <= LP_HK(S) <= OPT(S)`.
-/// This is the exact 0-cut Held-Karp relaxation on `{0} U S` (depot 0 with c(0,v)=0, c(u,0)=|u|,
-/// c(u,v)=|u|-ov(u,v), c(i,i)=+INF), with an exact integer dual optimality certificate.
+/// Exact O(n^3) open-path assignment lower bound `AP_open(S) <= LP_HK(S) <= OPT(S)`
+/// on a SUBSTRING-FREE set `req` with precomputed overlap matrix `ov` (`ov.len() == n * n`).
+/// For raw (possibly non-substring-free) input, call [`compute_ap_open`] instead.
+/// Unconditionally verifies exact integer dual feasibility `u[i] + v[j] <= cost(i, j)`.
 pub fn solve_ap_open(req: &[Vec<u8>], ov: &[u32]) -> usize {
     let n = req.len();
+    assert_eq!(ov.len(), n * n, "ov matrix size mismatch");
     if n == 0 {
         return 0;
     }
@@ -563,16 +586,31 @@ pub fn solve_ap_open(req: &[Vec<u8>], ov: &[u32]) -> usize {
         dual_sum += u[i + 1] + v[i + 1];
     }
     assert_eq!(total_cost, dual_sum, "AP_open primal != dual optimality check failed!");
-    // Also verify every dual constraint u[i+1] + v[j+1] <= cost(i, j) (exact zero-trust dual certificate)
+    // Unconditionally verify every dual constraint u[i+1] + v[j+1] <= cost(i, j).
     for i in 0..m {
         for j in 0..m {
             if i != j {
-                debug_assert!(u[i + 1] + v[j + 1] <= cost(i, j));
+                assert!(
+                    u[i + 1] + v[j + 1] <= cost(i, j),
+                    "AP_open dual infeasible at ({}, {})",
+                    i,
+                    j
+                );
             }
         }
     }
     assert!(total_cost >= 0);
     total_cost as usize
+}
+
+/// Convenience wrapper for `AP_open(S)` on arbitrary raw input (preprocesses to substring-free first).
+pub fn compute_ap_open(strings: &[Vec<u8>]) -> usize {
+    let req = crate::linear::preprocess_linear(strings);
+    if req.len() <= 1 {
+        return req.first().map(|s| s.len()).unwrap_or(0);
+    }
+    let (ov, _) = crate::rauzy::all_pairs_overlaps(&req);
+    solve_ap_open(&req, &ov)
 }
 
 /// Extracts cycles from permutation `assign`.
@@ -752,8 +790,43 @@ fn m0_iterated_patching(
         cyc_mino[c] = mo;
     }
 
+    let exact_merged_min_o = |ca: usize,
+                              cb: usize,
+                              u: usize,
+                              xm: usize,
+                              ov_uv: i64,
+                              ov_xmx: i64,
+                              o_ux: i64,
+                              o_xmv: i64,
+                              cycs: &[Vec<usize>],
+                              succ: &[usize],
+                              cyc_mino: &[i64]|
+     -> i64 {
+        // Fast O(1) path when neither cut edge attained its cycle's minimum overlap.
+        let mut m = o_ux.min(o_xmv);
+        if ov_xmx != cyc_mino[ca] {
+            m = m.min(cyc_mino[ca]);
+        } else {
+            for &w in &cycs[ca] {
+                if w != xm {
+                    m = m.min(ov[w * n + succ[w]] as i64);
+                }
+            }
+        }
+        if ov_uv != cyc_mino[cb] {
+            m = m.min(cyc_mino[cb]);
+        } else {
+            for &w in &cycs[cb] {
+                if w != u {
+                    m = m.min(ov[w * n + succ[w]] as i64);
+                }
+            }
+        }
+        m
+    };
+
     while alive_count > 1 {
-        let mut best_score = i64::MAX; // minimize delta_patch (or net open delta if thresholded)
+        let mut best_score = i64::MAX; // minimize delta_patch (or exact net open delta if thresholded)
         let mut best_move: Option<(usize, usize)> = None; // (u in C_b, x in C_a) -> cut (u->v) and (x^- -> x), link u->x and x^- -> v
 
         if n <= 500 {
@@ -769,15 +842,20 @@ fn m0_iterated_patching(
                     }
                     let xm = pred[x];
                     let ov_xmx = ov[xm * n + x] as i64;
-                    let delta_patch = (ov_uv + ov_xmx) - (ov[u * n + x] as i64 + ov[xm * n + v] as i64);
+                    let o_ux = ov[u * n + x] as i64;
+                    let o_xmv = ov[xm * n + v] as i64;
+                    let delta_patch = (ov_uv + ov_xmx) - (o_ux + o_xmv);
                     let score = if threshold_saving_only {
-                        // Net change in standalone open length:
-                        // new_open <= (w_a + w_b + delta_patch) + min(min_o_a, min_o_b, ov(u,x), ov(xm,v))
+                        // Exact net change in standalone open length:
+                        // new_open = (w_a + w_b + delta_patch) + exact_new_min_o
                         // vs old_open = (w_a + min_o_a) + (w_b + min_o_b)
-                        let new_min_o = cyc_mino[ca]
-                            .min(cyc_mino[cb])
-                            .min(ov[u * n + x] as i64)
-                            .min(ov[xm * n + v] as i64);
+                        let lb_min_o = cyc_mino[ca].min(cyc_mino[cb]).min(o_ux).min(o_xmv);
+                        if delta_patch + lb_min_o - cyc_mino[ca] - cyc_mino[cb] >= 0 {
+                            continue;
+                        }
+                        let new_min_o = exact_merged_min_o(
+                            ca, cb, u, xm, ov_uv, ov_xmx, o_ux, o_xmv, &cycs, &succ, &cyc_mino,
+                        );
                         let net = delta_patch + new_min_o - cyc_mino[ca] - cyc_mino[cb];
                         if net >= 0 {
                             continue;
@@ -798,17 +876,24 @@ fn m0_iterated_patching(
                 let cb = cid[u];
                 let v = succ[u];
                 let ov_uv = ov[u * n + v] as i64;
-                for &(x, o_ux) in &adj[u] {
+                for &(x, o_ux_u32) in &adj[u] {
                     let ca = cid[x];
                     if ca == cb {
                         continue;
                     }
                     let xm = pred[x];
                     let ov_xmx = ov[xm * n + x] as i64;
+                    let o_ux = o_ux_u32 as i64;
                     let o_xmv = ov[xm * n + v] as i64;
-                    let delta_patch = (ov_uv + ov_xmx) - (o_ux as i64 + o_xmv);
+                    let delta_patch = (ov_uv + ov_xmx) - (o_ux + o_xmv);
                     let score = if threshold_saving_only {
-                        let new_min_o = cyc_mino[ca].min(cyc_mino[cb]).min(o_ux as i64).min(o_xmv);
+                        let lb_min_o = cyc_mino[ca].min(cyc_mino[cb]).min(o_ux).min(o_xmv);
+                        if delta_patch + lb_min_o - cyc_mino[ca] - cyc_mino[cb] >= 0 {
+                            continue;
+                        }
+                        let new_min_o = exact_merged_min_o(
+                            ca, cb, u, xm, ov_uv, ov_xmx, o_ux, o_xmv, &cycs, &succ, &cyc_mino,
+                        );
                         let net = delta_patch + new_min_o - cyc_mino[ca] - cyc_mino[cb];
                         if net >= 0 {
                             continue;
@@ -822,7 +907,7 @@ fn m0_iterated_patching(
                         best_move = Some((u, x));
                     }
                 }
-                for &(xm, o_xmv) in &rev_adj[v] {
+                for &(xm, o_xmv_u32) in &rev_adj[v] {
                     let ca = cid[xm];
                     if ca == cb {
                         continue;
@@ -830,9 +915,16 @@ fn m0_iterated_patching(
                     let x = succ[xm];
                     let ov_xmx = ov[xm * n + x] as i64;
                     let o_ux = ov[u * n + x] as i64;
-                    let delta_patch = (ov_uv + ov_xmx) - (o_ux + o_xmv as i64);
+                    let o_xmv = o_xmv_u32 as i64;
+                    let delta_patch = (ov_uv + ov_xmx) - (o_ux + o_xmv);
                     let score = if threshold_saving_only {
-                        let new_min_o = cyc_mino[ca].min(cyc_mino[cb]).min(o_ux).min(o_xmv as i64);
+                        let lb_min_o = cyc_mino[ca].min(cyc_mino[cb]).min(o_ux).min(o_xmv);
+                        if delta_patch + lb_min_o - cyc_mino[ca] - cyc_mino[cb] >= 0 {
+                            continue;
+                        }
+                        let new_min_o = exact_merged_min_o(
+                            ca, cb, u, xm, ov_uv, ov_xmx, o_ux, o_xmv, &cycs, &succ, &cyc_mino,
+                        );
                         let net = delta_patch + new_min_o - cyc_mino[ca] - cyc_mino[cb];
                         if net >= 0 {
                             continue;
@@ -1083,10 +1175,12 @@ pub struct MultiCutResult {
     pub final_len: usize,
 }
 
-/// Runs exact O(N + nnz) APSP, dual-verified `AP_open` lower bound, exact Hungarian `M_0`,
+/// Preprocesses `strings` to a substring-free set (`preprocess_linear`), then runs exact
+/// all-pairs overlaps, dual-verified `AP_open` lower bound, exact Hungarian `M_0`,
 /// `M_0` Multi-Cut (iterated 2-cut cycle patching + `T_pair`/`T_3chain`), and sparse
 /// `Or-Opt(1..4) + orientation-preserving 3-opt` local search.
-pub fn solve_m0_multicut(req: &[Vec<u8>], max_ls_passes: usize) -> MultiCutResult {
+pub fn solve_m0_multicut(strings: &[Vec<u8>], max_ls_passes: usize) -> MultiCutResult {
+    let req = crate::linear::preprocess_linear(strings);
     if req.is_empty() {
         return MultiCutResult {
             superstring: Vec::new(),
@@ -1096,17 +1190,17 @@ pub fn solve_m0_multicut(req: &[Vec<u8>], max_ls_passes: usize) -> MultiCutResul
             final_len: 0,
         };
     }
-    let (ov, adj) = crate::rauzy::all_pairs_overlaps(req);
-    let ap_open_lb = solve_ap_open(req, &ov);
-    let (assign, m0_cost) = solve_min_cycle_cover(req, &ov, true);
-    let mc_ord = m0_multicut_pack(req, &ov, &adj, &assign);
-    let raw_multicut_len = order_length(req, &ov, &mc_ord);
+    let (ov, adj) = crate::rauzy::all_pairs_overlaps(&req);
+    let ap_open_lb = solve_ap_open(&req, &ov);
+    let (assign, m0_cost) = solve_min_cycle_cover(&req, &ov, true);
+    let mc_ord = m0_multicut_pack(&req, &ov, &adj, &assign);
+    let raw_multicut_len = order_length(&req, &ov, &mc_ord);
     let final_ord = if max_ls_passes > 0 {
-        local_search_order(req, &ov, &adj, &mc_ord, max_ls_passes)
+        local_search_order(&req, &ov, &adj, &mc_ord, max_ls_passes)
     } else {
         mc_ord
     };
-    let superstring = assemble_order(req, &ov, &final_ord);
+    let superstring = assemble_order(&req, &ov, &final_ord);
     let final_len = superstring.len();
     MultiCutResult {
         superstring,

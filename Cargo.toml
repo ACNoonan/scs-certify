@@ -42,3 +42,7 @@ path = "cycle_cover/cycle_cover.rs"
 [[bin]]
 name = "scs-certify"
 path = "certify/scs_certify.rs"
+
+[[bin]]
+name = "certify_bench"
+path = "certify/certify_bench.rs"

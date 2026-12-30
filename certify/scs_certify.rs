@@ -299,7 +299,7 @@ fn certify_reads(
     let mut bnb_nodes = 0usize;
     let mut bnb_ms = 0.0f64;
     if use_exact && best_s.len() > lb && req.len() <= 400 {
-        let bnb = solve_exact_bnb(&req, Some(best_s.len()), 50_000, 5000.0);
+        let bnb = solve_exact_bnb(&req, Some(&best_s), 50_000, 5000.0);
         bnb_nodes = bnb.nodes;
         bnb_ms = bnb.ms;
         if let Some(sup) = bnb.superstring {

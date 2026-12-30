@@ -1,0 +1,10 @@
+part1_exact_dp_1000_ms=117.5
+part2_dual_stair_ms=40.4
+part3_traps_ms=65.4
+part4_rand_n1000_L100: pre=8.8ms sam=24.6ms rauzy=9.1ms greedy=9.6ms verify=7.9ms total=60.0ms
+part4_rand_n10000_L100: pre=101.5ms sam=414.2ms rauzy=108.7ms greedy=120.4ms verify=100.7ms total=845.4ms
+part4_vntr_n200_L1000: pre=10.1ms sam=19.4ms rauzy=11.4ms greedy=10.8ms verify=9.9ms total=61.7ms
+part4_vntr_n500_L2000: pre=61.6ms sam=155.6ms rauzy=81.0ms greedy=66.9ms verify=53.2ms total=418.4ms
+part4_vntr_n1000_L1000: pre=62.3ms sam=122.6ms rauzy=42.1ms greedy=59.6ms verify=78.9ms total=365.6ms
+part4_large_ms=1756.9
+total_ms=1980.5

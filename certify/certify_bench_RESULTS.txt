@@ -1,0 +1,46 @@
+CERTIFY PIPELINE BENCHMARK (W_sam, LB_Rauzy, AP_open, M_0 Multi-Cut, Exact BnB)
+Every output is verified in O(L + |T|) time to contain every input string.
+
+1. 1,000 RANDOM INSTANCES (n=3..10, exact OPT by Held-Karp)
+  All bounds <= OPT:        1000 / 1000 (W, W_max, W_comp, W_sam, LB_Rauzy, AP_open)
+  W_sam == W_max:            435 / 1000
+  LB_Rauzy > W_max:           38 / 1000
+  AP_open  > W_max:           26 / 1000
+  2a+rot+Or-Opt == OPT:      969 / 1000
+  Greedy+rot+Or-Opt == OPT:  963 / 1000
+  M0-MultiCut == OPT:        995 / 1000
+  Best heuristic == OPT:    1000 / 1000
+  Certified 0% (W_max):      744 / 1000
+  Certified 0% (all fast):   838 / 1000
+  Certified 0% (+BnB):      1000 / 1000 (total BnB nodes: 1791)
+
+2. MULTI-SCALE PERIODIC STAIRCASE DualStair(M): LB_Rauzy == OPT > W_max, W_comp, AP_open
+   M    n     W  W_max  W_comp  AP_open  LB_Rauzy   Gr+OrO  M0-Multi    cert_gap
+   5   17    17     22      22       22        30       30        30    0% (OPT)
+   8   26    26     34      34       34        48       48        48    0% (OPT)
+  12   38    38     50      50       50        72       72        72    0% (OPT)
+  15   47    47     62      62       62        90       90        90    0% (OPT)
+
+3. LOCAL-SEARCH & SINGLE-CUT TRAPS
+  3a. 3/2 local-search trap (6 binary strings, OPT = 4k + 3):
+   k   OPT  W_max  2a+OrOpt+  Gr+OrOpt+  M0-Multi  BnB_OPT  BnB_nodes
+   3    15     15         20         20        15       15          1
+   4    19     19         26         26        19       19          1
+   5    23     23         32         32        23       23          1
+   6    27     27         38         38        27       27          1
+   7    31     31         44         44        31       31          1
+   8    35     35         50         50        35       35          1
+
+  3b. U5(r) tandem-repeat flank trap (5 strings):
+    r   OPT  W_max  LB_Rauzy   Greedy  M0-Multi  BnB_OPT
+   10    92     92        82      157        92       92
+   20   162    162       152      297       162      162
+   50   372    372       362      717       372      372
+
+4. COMPACT O(L) LINEAR-MEMORY SCALING (W_sam + LB_Rauzy + Aho-Corasick Greedy + Verify)
+  instance              n_req      bytes   substrings     sam_st    W_sam  LB_Rauzy    Gr+rot    ratio
+  rand_n1000_L100        1000     100000      4330155     149488    95424     89085     95425  1.0000x
+  rand_n10000_L100      10000    1000000     41779039    1469806   938132    874490    938132  1.0000x
+  vntr_n200_L1000         200     200000     17411549     210132    19840     19825     19880  1.0020x
+  vntr_n500_L2000         500    1000000    180539617    1055651    99580     99627     99700  1.0007x
+  vntr_n1000_L1000        997     997000     90506194    1049464    99440     99409     99440  1.0000x

@@ -3,10 +3,18 @@
 //! This crate implements the algorithm of OpenAI's paper *A Polynomial-Time
 //! 2-Approximation for Shortest Common Superstring* (September 24, 2026), and adds:
 //!
-//! * `W_max`, a lower bound on the optimum that is never weaker than the paper's `W`
-//!   and comes for free from the same counts ([`counts`]);
-//! * order-extraction trim, Or-Opt and Or-Opt+, which only ever shorten the output,
-//!   so the factor-2 guarantee is kept ([`improve`]);
+//! * `W_max` and `W_comp`, lower bounds on the optimum that are never weaker than the paper's
+//!   `W` and come from the same forced counts ([`counts`]);
+//! * `W_sam`, an `O(L)` linear-memory forced-count lower bound on a Generalized Suffix Automaton
+//!   ([`sam`]);
+//! * `LB_Rauzy` and `O(N + nnz)` exact all-pairs overlaps via SA-IS, Kasai LCP, and a downward
+//!   DSU sweep ([`rauzy`]);
+//! * `O(L)` Aho-Corasick preprocessing, linear Greedy, and `O(L + |T|)` containment verification
+//!   ([`linear`]);
+//! * `M_0` Multi-Cut cycle opening and dual-verified `AP_open` lower bound ([`multicut`]);
+//! * pure-Rust exact integer Carpaneto-Toth ATSP Branch-and-Bound ([`bnb`]);
+//! * order-extraction trim, `O(n)` cyclic rotation, Or-Opt and Or-Opt+, which only ever shorten
+//!   the output, so the factor-2 guarantee is kept ([`improve`]);
 //! * the classical Greedy algorithm and the Greedy counterexample family of
 //!   Chukhin et al., arXiv:2609.01365 ([`greedy`], [`instances`]);
 //! * an exact Held-Karp solver used to check everything on small inputs ([`exact`]).

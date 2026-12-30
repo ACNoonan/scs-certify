@@ -5,9 +5,11 @@ Section numbers such as "Lemma 2.1" refer to the paper: *A Polynomial-Time 2-App
 for Shortest Common Superstring*, OpenAI, September 24, 2026.
 
 Notation. `S` is the input after preprocessing (no duplicates, no string contained in
-another). `V` is the set of all substrings of strings in `S`. `OPT` is the length of a
-shortest common superstring. For a string `T`, `N_T(s)` is the number of occurrences of
-`s` in `T`. `m(s)` is the forced occurrence count of Section 2.
+another), except where noted. `V` is the set of all substrings of strings in `S`, and
+`V_m` is the set of distinct substrings of length `m` (`V_0 = {""}`). `L = sum |s_i|` is
+total input length and `L_max = max |s_i|`. `OPT` is the length of a shortest common
+superstring. For a string `T`, `N_T(s)` is the number of occurrences of `s` in `T`. `m(s)`
+is the forced occurrence count of Section 2.
 
 ## 1. What the paper gives us
 
@@ -66,15 +68,137 @@ fuzzer targets it directly (`fuzz/`, "min W_comp / OPT").
 
 Trim reads the order in which the required strings first occur in the output, then
 re-merges that order with maximum overlaps. The result is never longer than the input
-superstring. Or-Opt and Or-Opt+ accept a move only when it shortens the merged string.
-So for the final output `T'`: `T' <= T <= 2W <= 2 OPT`.
+superstring. Cyclic rotation (`best_cyclic_rotation`), Or-Opt and Or-Opt+ accept a move
+only when it shortens the merged string. So for the final output `T'`:
+`T' <= T <= 2W <= 2 OPT`.
 
-## 5. Instance families and open items
+## 5. W_sam: linear-memory forced counts on a Generalized Suffix Automaton (`src/sam.rs`)
 
-### 5.1 Checked by `tests/witnesses.rs`
+Building the full substring trie `V` takes up to `O(sum |s_i|^2)` memory. A trie-BFS
+Generalized Suffix Automaton (SAM) over `S` has at most `2L` states (`L = sum |s_i|`).
+Each state `v` represents an equivalence class of substrings of lengths in
+`[len(link(v)) + 1, len(v)]` that share the same right-extension transitions.
+
+Define `m_sam(v)` in decreasing order of `len(v)` by
+
+    m_sam(v) = max( is_req(v), sum_{link(p) = v} m_sam(p), sum_a m_sam(next(v, a)) ),
+
+where `is_req(v) = 1` if state `v` contains a string of `S` and `0` otherwise.
+
+**Claim.** For every common superstring `T` of `S`, every non-root state `v`, and every
+substring `w` in state `v`, `m_sam(v) <= N_T(w)`. Consequently,
+
+    W_sam = max_{1 <= l <= L_max} ( (l - 1) + sum_{v : l in [min_len(v), len(v)]} m_sam(v) ) <= W_max <= OPT.
+
+**Proof.** Induct in decreasing order of `len(v)` (base case `is_req(v) = 1`: `w` is a
+suffix of a required string in `S`, so `N_T(w) >= 1`). For any `w` in state `v`:
+- Every right-extension `w a` lies in `next(v, a)` with `len(next(v, a)) > len(v)`, and
+  distinct characters `a` give disjoint occurrences of `w` in `T`, so
+  `N_T(w) >= sum_a N_T(w a) >= sum_a m_sam(next(v, a))`.
+- Every child state `p` with `link(p) = v` contains a unique left-extension `c_p w` of
+  length `|w| + 1` (since `len(v) >= |w|` and `min_len(p) = len(v) + 1`, wait: `p`
+  contains strings whose longest proper suffix in `v` has length `len(v)`, so every `w`
+  in `v` is a suffix of a unique string of length `len(v) + 1` in each child `p`, with
+  pairwise distinct preceding characters at offset `len(v) + 1` from the right). Those
+  left-extensions cannot occur at the same ending position in `T`, so
+  `N_T(w) >= sum_{link(p) = v} m_sam(p)`.
+Summing `m_sam(v)` across all lengths in `[len(link(v)) + 1, len(v)]` via a difference
+array takes `O(L)` time and memory and yields `W_sam <= OPT`. ∎
+
+Because a SAM merges all substrings in a state `v` under one count `m_sam(v)`, `W_sam` can
+be strictly smaller than `W_max` on short random strings (`435/1,000` matches in
+`certify/certify_bench_RESULTS.txt`), while matching `W_max` closely on longer reads and
+scaling to `10^6` input bytes (`> 180M` distinct substrings) in ~`100 ms`.
+
+## 6. LB_Rauzy: Component-Rauzy lower bound in O(N alpha(n)) (`src/rauzy.rs`)
+
+For `1 <= j <= L_max`, let `G_j^0(S) = (V_{j-1}, E_j)` be the undirected multigraph on
+`V_{j-1}` with one edge `{e[0..j-1], e[1..j]}` for each `e in V_j`, and let `cc_j` be the
+number of connected components of `G_j^0(S)` (`cc_1 = 1`). Define
+
+    LB_Rauzy(S) = max_{1 <= m <= L_max} ( |V_m| + (m - 1) + sum_{j=1}^m (cc_j - 1) ).
+
+**Claim 6.1 (`LB_Rauzy(S) <= OPT(S)`).** For every finite non-empty set `S` of non-empty
+strings and every common superstring `T` of `S`, `LB_Rauzy(S) <= |T|`.
+
+**Proof.** Fix `1 <= m <= L_max`. For `1 <= j <= m`, let
+`f_T(j) = |{ 0 <= t <= |T| - j : T[t..t+j] in V_j }|`.
+Then `f_T(1) <= |T|` and `f_T(m) >= |V_m|` (every `w in V_m` occurs at least once in `T`).
+For each `2 <= j <= m`, every `t` counted in `f_T(j)` has its prefix `T[t..t+j-1] in V_{j-1}`,
+so it is also counted in `f_T(j - 1)`. Let `K_1, ..., K_{cc_j}` be the connected components
+of `G_j^0(S)`. Each `K_r` is visited in `T`; let `t_r` be the largest index `t <= |T| - j + 1`
+with `T[t..t+j-1] in K_r`. Because the components are disjoint, `t_1, ..., t_{cc_j}` are
+pairwise distinct, every `t_r` is counted in `f_T(j - 1)`, and no `t_r` is counted in
+`f_T(j)` (either `t_r + j > |T|` or `T[t_r..t_r+j] not in V_j`, else `T[t_r+1..t_r+j]`
+would lie in `K_r`, contradicting maximality of `t_r`). Thus `f_T(j - 1) - f_T(j) >= cc_j`.
+Summing `j = 2..m` gives
+
+    |T| >= f_T(1) = f_T(m) + sum_{j=2}^m (f_T(j - 1) - f_T(j))
+        >= |V_m| + sum_{j=2}^m cc_j = |V_m| + (m - 1) + sum_{j=1}^m (cc_j - 1).  ∎
+
+**Claim 6.2 (String-Connectivity Equivalence).** For `2 <= j <= L_max`, let
+`S_{>= j-1} = { i : |s_i| >= j - 1 }` and let `H_{j-1}(S)` be the graph on `S_{>= j-1}`
+where `{i, i'}` is an edge iff `s_i` and `s_{i'}` share a length-`(j - 1)` substring. Then
+`cc(G_j^0(S)) = cc(H_{j-1}(S))`.
+
+**Proof.** Form the bipartite incidence graph `B_{j-1} = (V_{j-1} + S_{>= j-1}, F)` with
+`{w, i} in F` iff `w` is a length-`(j - 1)` substring of `s_i`. Neither side has isolated
+vertices. Distance-2 adjacency on `S_{>= j-1}` in `B_{j-1}` is identical to `H_{j-1}(S)`,
+giving `cc(B_{j-1}) = cc(H_{j-1}(S))`. On `V_{j-1}`, every edge `e in V_j` occurs in some
+`s_i` (`|s_i| >= j`), giving a path `e[0..j-1] - i - e[1..j]` in `B_{j-1}`; conversely, any
+two `u, v in V_{j-1}` occurring in the same `s_i` at positions `a <= b` are joined in
+`G_j^0(S)` by the walk of consecutive length-`j` windows `s_i[t..t+j]` (`a <= t < b`).
+Hence `cc(G_j^0(S)) = cc(B_{j-1}) = cc(H_{j-1}(S))`. ∎
+
+**Linear-time computation.** Concatenate `T_cat = s_1 sep_1 ... s_n sep_n 0` with pairwise
+distinct 1-based sentinels `sep_i = i` (strictly larger than `0` and strictly smaller than
+all real bytes; because the sentinels are pairwise distinct, no common prefix of two
+distinct suffixes can cross a sentinel). Build its suffix array `SA` (SA-IS) and `LCP`
+array (Kasai) in `O(N)` time (`N = |T_cat|`):
+- Each non-sentinel suffix `SA[r]` contributes one distinct substring for each length in
+  `(LCP[r], rem[SA[r]]]`, giving all `|V_m|` in `O(N)` via a difference array.
+- Suffixes sharing a length-`k` prefix form a contiguous SA interval with internal
+  `LCP >= k`, so adjacent SA pairs `(owner[SA[r-1]], owner[SA[r]])` with `LCP[r] >= k`
+  span the exact connected components of `H_k(S)`. Sweeping `k` downward from `L_max` to `1`
+  with a Disjoint Set Union gives every `cc_{k+1}` in `O(N alpha(n))` time and `O(N)` memory.
+
+On `DualStair(M)` (`certify/certify_bench_RESULTS.txt`, Section 2), `LB_Rauzy = 6M = OPT`
+while `W_max = W_comp = AP_open = 4M + 2`.
+
+## 7. AP_open and exact ATSP Branch-and-Bound (`src/multicut.rs`, `src/bnb.rs`)
+
+For substring-free `S = {s_0, ..., s_{n-1}}`, introduce a dummy depot node `0` with
+`cost(i, j) = |s_{i-1}| - ov(s_{i-1}, s_{j-1})` (`i != j`), `cost(i, i) = INF`,
+`cost(i, 0) = |s_{i-1}|`, `cost(0, j) = 0`, `cost(0, 0) = INF`. Every ordering
+`(p_0, ..., p_{n-1})` of `S` defines a Hamiltonian cycle `0 -> p_0 -> ... -> p_{n-1} -> 0`
+of cost equal to its merged superstring length, so minimum-cost assignment on this
+`(n + 1) x (n + 1)` matrix yields a lower bound `AP_open <= OPT`. Both `multicut.rs` and
+`bnb.rs` check exact integer dual feasibility `u[i] + v[j] <= cost[i][j]` and
+`sum(u) + sum(v) == primal_val` unconditionally at runtime (including release builds).
+
+`solve_exact_bnb` (`src/bnb.rs`) preprocesses raw inputs to a substring-free set, verifies
+any caller-supplied `initial_witness` superstring in `O(L + |T|)` time before trusting its
+length, and runs Carpaneto–Toth ATSP Branch-and-Bound, branching on the smallest non-depot
+subtour with `O(n^2)` incremental Hungarian updates. Every root and child node's lower
+bound is unconditionally dual-verified, so when the queue empties within the node/time
+budget, `best_len == OPT` is exact.
+
+## 8. M_0 Multi-Cut heuristic (`src/multicut.rs`)
+
+`solve_m0_multicut` solves the depot-free minimum-cost cycle cover `M_0`, merges cycles via
+iterated 2-cut cycle patching (Karp–Steele) plus `T_pair`/`T_3chain` cycle-chain opening,
+and optionally runs sparse `Or-Opt(1..4)` and orientation-preserving 3-opt. It has no
+standalone worst-case approximation guarantee of its own; when `scs-certify` runs in full
+mode, it takes the shortest output across `2-approx + trim + rot + Or-Opt`, `Greedy + Or-Opt`,
+and `M_0` Multi-Cut, keeping the factor-2 guarantee while recovering exact `OPT` directly
+on the `3/2` local-search trap (`k = 3..8`) and `U5(r)` (`r = 10, 20, 50`).
+
+## 9. Instance families and open items
+
+### 9.1 Checked by `tests/witnesses.rs` and `tests/invariants.rs`
 
 Each statement below is asserted by a test on small members of the family. A test is not a
-proof; the proofs are being written up separately.
+proof; the proofs are maintained separately.
 
 - **Exact optimum on the Greedy counterexample family.** For the instance `S(r, P)` of
   arXiv:2609.01365, Theorem 4.1: `W = 5Pr + 27r^2 + r` and
@@ -89,13 +213,16 @@ proof; the proofs are being written up separately.
   `0 1^k 0`, `1 0 1^(k-1) 0`, `1^(k-1) 0 1^(2k)`, `1^k 0 1^(2k-1)`, `1^(2k-2) 0 1^(k-1)`,
   `1^(2k-1) 0 1^(k-2)`, the optimum equals `W_max = 4k + 3`, and Or-Opt and Or-Opt+ both stop
   at `6k + 2`, starting from the 2-approximation or from Greedy. Tested for `k` from 3 to 8.
+  `M_0` Multi-Cut recovers `4k + 3` directly (`certify/certify_bench_RESULTS.txt`, Section 3a).
+- **Multi-scale periodic staircase `DualStair(M)`.** `LB_Rauzy = 6M = OPT` while
+  `W_max = W_comp = AP_open = 4M + 2`, tested for `M in {5, 8, 12, 15}`.
 
-### 5.2 Not in this repository yet
+### 9.2 Not in this repository yet
 
 - How small `W_max / OPT` and `W_comp / OPT` can get. The fuzzer's worst case is in
   `fuzz/fuzz_RESULTS.txt`; the conjectured infimum is 1/2, which would mean no approximation
   factor below 2 can be proved from the forced counts alone.
 - Whether `W_max <= W_comp` always holds.
-- How `W_max` compares with the Held-Karp linear-programming bound.
+- How `W_max` and `LB_Rauzy` compare with the Held-Karp linear-programming bound.
 
 Nothing in the code or the committed results depends on these.

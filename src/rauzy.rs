@@ -299,6 +299,7 @@ pub struct RauzyResult {
     pub total_substrings: u64,
     pub l_min: usize,
     pub l_max: usize,
+    /// Number of non-empty input strings.
     pub n_input: usize,
     pub total_input_bytes: usize,
     pub v_counts: Vec<usize>, // indexed 1..=l_max (0 unused)
@@ -496,7 +497,7 @@ pub fn compute_lb_rauzy(raw_strings: &[Vec<u8>]) -> RauzyResult {
 
 /// Exact O(N) substring-free preprocessing using generalized SA + LCP.
 /// Removes empty strings, exact duplicates, and any string that is a substring of another.
-/// Preserves relative order of surviving strings.
+/// Returns surviving strings in lexicographical order.
 pub fn preprocess_substring_free(raw_strings: &[Vec<u8>]) -> Vec<Vec<u8>> {
     // 1. Remove empty strings and exact duplicates (keeping first occurrence)
     let mut seen: HashSet<&[u8]> = HashSet::with_capacity(raw_strings.len());
@@ -580,9 +581,10 @@ pub fn preprocess_substring_free(raw_strings: &[Vec<u8>]) -> Vec<Vec<u8>> {
     out
 }
 
-/// Exact O(N + nnz) all-pairs suffix-prefix overlaps on a SUBSTRING-FREE set `strings`.
-/// Returns dense `ov[i * n + j]` (for `i != j`, and also proper self-overlap `ov[i * n + i]`)
-/// plus sparse outgoing adjacency list `adj[i] = Vec<(j, ov_val)>` of nonzero overlaps (`i != j`).
+/// Exact all-pairs suffix-prefix overlaps on a SUBSTRING-FREE set `strings`.
+/// Computes the sparse nonzero overlap list `adj` in O(N + nnz) time and populates
+/// the dense `ov[i * n + j]` table (O(N + n^2) time and space, including proper
+/// self-overlap `ov[i * n + i]`).
 pub fn all_pairs_overlaps(strings: &[Vec<u8>]) -> (Vec<u32>, Vec<Vec<(usize, u32)>>) {
     let n = strings.len();
     let mut ov = vec![0u32; n * n];

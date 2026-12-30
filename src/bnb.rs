@@ -10,7 +10,8 @@ use std::collections::BinaryHeap;
 use std::time::Instant;
 
 use crate::improve::merge_order;
-use crate::strings::{contains_subslice, overlap};
+use crate::linear::{preprocess_linear, verify_all_contained_linear};
+use crate::strings::overlap;
 
 const INF: i64 = 1i64 << 45;
 const NONE: usize = usize::MAX;
@@ -300,18 +301,25 @@ fn extract_tour_order(row_match: &[usize]) -> Option<Vec<usize>> {
     }
 }
 
-/// Exact integer Carpaneto-Toth ATSP Branch-and-Bound for SCS on preprocessed `req`.
+/// Exact integer Carpaneto-Toth ATSP Branch-and-Bound for SCS.
 ///
-/// Always returns a verified lower bound `final_lb <= OPT` (exact integer dual proof at every
-/// leaf). When `proven_optimal` is true, `best_len == final_lb == OPT` and `superstring` (if
-/// improved over `initial_ub`, or when `initial_ub` is `None`) is verified to contain all `req`.
+/// Preprocesses `strings` to a substring-free set internally (`preprocess_linear`), so duplicates,
+/// empty strings, and contained substrings are handled soundly.
+///
+/// `initial_witness`, if provided, must be a valid common superstring of `strings` (verified in
+/// `O(L + |T|)` time before its length is accepted as an upper bound).
+///
+/// Always returns a dual-verified lower bound `final_lb <= OPT` (exact integer dual feasibility
+/// is checked unconditionally at the root and at every child node). When `proven_optimal` is true,
+/// `best_len == final_lb == OPT` and `superstring` is verified to contain all input strings.
 pub fn solve_exact_bnb(
-    req: &[Vec<u8>],
-    initial_ub: Option<usize>,
+    strings: &[Vec<u8>],
+    initial_witness: Option<&[u8]>,
     max_nodes: usize,
     time_limit_ms: f64,
 ) -> BnbResult {
     let t0 = Instant::now();
+    let req = preprocess_linear(strings);
     let n = req.len();
     if n == 0 {
         return BnbResult {
@@ -337,6 +345,7 @@ pub fn solve_exact_bnb(
     }
 
     let n_all = n + 1;
+    assert!(n_all <= u16::MAX as usize, "solve_exact_bnb supports at most 65534 strings");
     let mut base_cost = vec![vec![INF; n_all]; n_all];
     for j in 1..n_all {
         base_cost[0][j] = 0;
@@ -355,17 +364,30 @@ pub fn solve_exact_bnb(
 
     let (root_val, root_rm, root_cm, root_u, root_v) =
         hungarian_full(&base_cost).expect("root assignment infeasible");
-    debug_assert!(verify_ap_dual(&base_cost, &root_u, &root_v, root_val).is_ok());
+    assert!(
+        verify_ap_dual(&base_cost, &root_u, &root_v, root_val).is_ok(),
+        "root AP dual certificate failed"
+    );
 
     let root_lb = root_val as usize;
-    let mut best_len = initial_ub.unwrap_or(usize::MAX);
-    let mut best_str: Option<Vec<u8>> = None;
+    let (mut best_len, mut best_str) = if let Some(w) = initial_witness {
+        assert!(
+            verify_all_contained_linear(w, &req).is_ok(),
+            "initial_witness does not contain all input strings"
+        );
+        (w.len(), Some(w.to_vec()))
+    } else {
+        (usize::MAX, None)
+    };
 
     // Check if root AP is already a single Hamiltonian tour.
     if let Some(ord) = extract_tour_order(&root_rm) {
         let ordered: Vec<Vec<u8>> = ord.into_iter().map(|idx| req[idx - 1].clone()).collect();
         let cand = merge_order(&ordered);
-        debug_assert!(req.iter().all(|s| contains_subslice(&cand, s)));
+        assert!(
+            verify_all_contained_linear(&cand, &req).is_ok(),
+            "root BnB tour missing input string"
+        );
         if cand.len() < best_len {
             best_len = cand.len();
             best_str = Some(cand);
@@ -382,9 +404,10 @@ pub fn solve_exact_bnb(
     }
 
     if best_len <= root_lb {
+        assert_eq!(best_len, root_lb, "verified superstring shorter than root AP bound");
         return BnbResult {
             proven_optimal: true,
-            superstring: None,
+            superstring: best_str,
             best_len,
             root_lb,
             final_lb: root_lb,
@@ -479,7 +502,7 @@ pub fn solve_exact_bnb(
                     if chain_len < n_all {
                         break;
                     }
-                } else if chain_len < n_all {
+                } else if chain_len + 1 < n_all {
                     // Forbid closing this proper chain into a subtour: (tail, head).
                     cur_forbidden.push((tail as u16, head as u16));
                 }
@@ -541,10 +564,18 @@ pub fn solve_exact_bnb(
             }
 
             let mut ch_val = 0i64;
+            let mut dual_sum = 0i64;
             for i in 0..n_all {
                 ch_val += base_cost[i][rm[i]];
+                dual_sum += u[i] + v[i];
+                for j in 0..n_all {
+                    let c = eff_cost(i, j);
+                    if c < INF {
+                        assert!(u[i] + v[j] <= c, "child AP dual infeasible at ({}, {})", i, j);
+                    }
+                }
             }
-            debug_assert_eq!(ch_val, u.iter().sum::<i64>() + v.iter().sum::<i64>());
+            assert_eq!(ch_val, dual_sum, "child AP primal != dual");
 
             if ch_val as usize >= best_len {
                 continue;
@@ -553,8 +584,11 @@ pub fn solve_exact_bnb(
             if let Some(ord) = extract_tour_order(&rm) {
                 let ordered: Vec<Vec<u8>> = ord.into_iter().map(|idx| req[idx - 1].clone()).collect();
                 let cand = merge_order(&ordered);
-                debug_assert_eq!(cand.len(), ch_val as usize);
-                debug_assert!(req.iter().all(|s| contains_subslice(&cand, s)));
+                assert_eq!(cand.len(), ch_val as usize, "BnB tour length mismatch");
+                assert!(
+                    verify_all_contained_linear(&cand, &req).is_ok(),
+                    "BnB tour missing input string"
+                );
                 if cand.len() < best_len {
                     best_len = cand.len();
                     best_str = Some(cand);

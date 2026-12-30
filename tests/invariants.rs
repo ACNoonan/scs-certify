@@ -358,3 +358,44 @@ fn m0_multicut_invariants_and_u5_recovery() {
     let mc_eq = solve_m0_multicut(&preprocess(&u5_eq), 0);
     assert_eq!(mc_eq.raw_multicut_len, 61);
 }
+
+#[test]
+fn non_substring_free_and_edge_case_audit_regressions() {
+    use scs2approx::bnb::solve_exact_bnb;
+    use scs2approx::multicut::{compute_ap_open, solve_m0_multicut, solve_min_cycle_cover};
+
+    // Non-substring-free inputs must return true OPT (not inflated bounds).
+    let sub_case = inst(&["abc", "b"]);
+    assert_eq!(compute_ap_open(&sub_case), 3);
+    let mc1 = solve_m0_multicut(&sub_case, 10);
+    assert_eq!(mc1.ap_open_lb, 3);
+    assert_eq!(mc1.final_len, 3);
+    let bnb1 = solve_exact_bnb(&sub_case, None, 1000, 1000.0);
+    assert!(bnb1.proven_optimal && bnb1.best_len == 3 && bnb1.final_lb == 3);
+
+    let dup_case = inst(&["a", "a"]);
+    assert_eq!(compute_ap_open(&dup_case), 1);
+    let mc2 = solve_m0_multicut(&dup_case, 10);
+    assert_eq!(mc2.ap_open_lb, 1);
+    assert_eq!(mc2.final_len, 1);
+    let bnb2 = solve_exact_bnb(&dup_case, None, 1000, 1000.0);
+    assert!(bnb2.proven_optimal && bnb2.best_len == 1 && bnb2.final_lb == 1);
+
+    // n == 1 with allow_self_loops == false is infeasible.
+    let single = inst(&["abc"]);
+    let (assign, cost) = solve_min_cycle_cover(&single, &[0u32], false);
+    assert!(assign.is_empty() && cost == i64::MAX);
+
+    // Exact merged-cycle min-overlap check on {aab, aba, baa} (OPT = 5).
+    let cyc_case = inst(&["aab", "aba", "baa"]);
+    let mc3 = solve_m0_multicut(&cyc_case, 0);
+    assert_eq!(mc3.final_len, 5);
+}
+
+#[test]
+#[should_panic(expected = "initial_witness does not contain all input strings")]
+fn bnb_rejects_invalid_initial_witness() {
+    use scs2approx::bnb::solve_exact_bnb;
+    let s = inst(&["ab", "cd"]);
+    let _ = solve_exact_bnb(&s, Some(b"ab"), 1000, 1000.0);
+}

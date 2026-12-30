@@ -1,25 +1,35 @@
 # scs-2approx
 
-A Rust implementation of the polynomial-time 2-approximation for **Shortest Common
-Superstring** from OpenAI's paper [*A Polynomial-Time 2-Approximation for Shortest Common
-Superstring*](https://github.com/openai/math/tree/main/preprints/A-Polynomial-Time-2-Approximation-for-Shortest-Common-Superstring-September-24-2026) (September 24, 2026), with one addition:
-a **stronger lower bound on the optimum**, `W_max`, built from the paper's own counts. With it
-the solver can often prove its output is a shortest superstring, including on instances where
-the paper's bound `W` cannot.
+A zero-dependency Rust library and CLI (`scs-certify`) for **Shortest Common Superstring**
+(SCS) with per-instance lower-bound optimality certificates.
 
-Shortest Common Superstring: given strings, find the shortest string that contains each
-of them. It is NP-hard. The paper gives the first algorithm guaranteed to be within a
-factor 2 of the shortest. This repository implements that algorithm, tests it against an
-exact solver, and measures it.
+It implements the polynomial-time 2-approximation from OpenAI's paper
+[*A Polynomial-Time 2-Approximation for Shortest Common Superstring*](https://github.com/openai/math/tree/main/preprints/A-Polynomial-Time-2-Approximation-for-Shortest-Common-Superstring-September-24-2026)
+(September 24, 2026), alongside linear-memory bounds, a multi-cut cycle-opening solver,
+an exact branch-and-bound mode, and a linear-time containment verifier:
+
+- **Forced-count lower bounds:** `W` (paper), `W_max` and `W_comp` (full substring trie),
+  and `W_sam` (`O(L)` memory via a Generalized Suffix Automaton).
+- **Component-Rauzy lower bound (`LB_Rauzy`):** exact `O(N alpha(n))` time and `O(N)`
+  memory via SA-IS, Kasai LCP, and a downward DSU sweep, without enumerating substrings.
+- **Open-path assignment bound (`AP_open`) and exact ATSP Branch-and-Bound (`--exact`):**
+  pure-Rust Carpaneto–Toth solver with exact integer dual checks.
+- **Heuristics:** 2-approximation + trim + `O(n)` cyclic rotation + Or-Opt/Or-Opt+,
+  `O(L)` Aho-Corasick Greedy, and `M_0` Multi-Cut cycle opening.
+- **Verification:** `O(L + |T|)` Aho-Corasick check that every output contains every input
+  string, plus exact `u128` rational gap reporting.
 
 No dependencies. Stable Rust.
 
 ```
-cargo test          # 11 tests, a few seconds
-./reproduce.sh      # rebuilds the result files below, about 1 minute
+cargo test                                         # 20 tests (invariants, witnesses, doc-test)
+cargo run --release --bin scs-certify -- --self-test
+./reproduce.sh                                     # rebuilds all *_RESULTS.txt files
 ```
 
 ## Use it
+
+### Library
 
 ```rust
 let reads: Vec<Vec<u8>> = ["GATTACA", "TACAGA", "AGATT"]
@@ -33,24 +43,43 @@ sol.certified_ratio();        // |superstring| / lower_bound, an upper bound on 
 sol.is_certified_optimal();   // true when the two meet
 ```
 
-## What is here beyond the paper
+Direct entry points for the compact and certifying modules live in `scs2approx::sam`,
+`scs2approx::rauzy`, `scs2approx::linear`, `scs2approx::multicut`, and `scs2approx::bnb`.
 
-| | Source | What it does |
+### CLI (`scs-certify`)
+
+```bash
+# Line-delimited strings (or --fasta for FASTA input)
+printf "GATTACA\nTACAGA\nAGATT\n" | cargo run --release --bin scs-certify -- --json
+
+# Force linear-memory O(L) compact mode (W_sam + LB_Rauzy + Aho-Corasick Greedy)
+cargo run --release --bin scs-certify -- --compact reads.fa --fasta --out superstring.txt
+
+# Enable pure-Rust exact Carpaneto-Toth ATSP Branch-and-Bound when a gap remains
+cargo run --release --bin scs-certify -- --exact input.txt --json
+```
+
+`scs-certify` checks containment of every raw input string before printing a result and
+reports exact rational gaps (`len / lb`) in `u128` arithmetic.
+
+## Components
+
+| Component | Module | Role |
 |---|---|---|
-| The 2-approximation | the paper | Outputs a superstring of length at most `2W`, where `W <= OPT` |
-| `W_max` | this repository | A lower bound with `W <= W_max <= OPT`, from counts the algorithm already computes. Proof in [docs/theory.md](docs/theory.md) |
-| Trim, Or-Opt, Or-Opt+ | standard local search | Shorten the output. They never lengthen it, so the factor 2 is kept |
-| Exact solver, Greedy, fuzzer | this repository | The checks |
-
-The paper proves its guarantee against `W`, a lower bound it builds from forced
-occurrence counts of single characters. The same counts exist for every substring length,
-and each length gives its own lower bound. `W_max` is the best of them. On the instances
-in section 2 it is the difference between "within 7% to 35% of optimal" and "optimal".
+| 2-approximation (`<= 2W`) | `src/solver.rs` | Full-trie implementation of the paper's algorithm |
+| `W_max`, `W_comp` | `src/counts.rs` | Per-length and per-component forced-count lower bounds ([docs/theory.md](docs/theory.md)) |
+| `W_sam` | `src/sam.rs` | `O(L)` linear-memory forced-count lower bound on a Generalized Suffix Automaton |
+| `LB_Rauzy` & `O(N + nnz)` APSP | `src/rauzy.rs` | Exact `O(N alpha(n))` Component-Rauzy bound via SA-IS + LCP + DSU |
+| `O(L)` preprocess, Greedy, verify | `src/linear.rs` | Aho-Corasick substring removal, linear Greedy, and `O(L + \|T\|)` verifier |
+| `M_0` Multi-Cut & `AP_open` | `src/multicut.rs` | Iterated 2-cut cycle patching + `T_pair`/`T_3chain` opening + dual-verified `AP_open` |
+| Exact ATSP Branch-and-Bound | `src/bnb.rs` | Pure-Rust Carpaneto–Toth exact solver (`--exact`) |
+| Trim, cyclic cut, Or-Opt, Or-Opt+ | `src/improve.rs` | Monotone post-processing (preserves the factor-2 bound) |
+| Held-Karp exact DP (`n <= 18`) | `src/exact.rs` | Independent exact reference for small-instance verification |
 
 ## Results
 
-Every number here is in a committed file that `./reproduce.sh` rebuilds byte for byte.
-Timings are from one laptop (Apple M5) and will differ on yours.
+Every number below comes from a committed `*_RESULTS.txt` file that `./reproduce.sh`
+rebuilds byte for byte. Timings are from one laptop (Apple M5) and will differ on yours.
 
 ### 1. The inequalities hold against the exact optimum
 
@@ -155,21 +184,78 @@ when a string's own border (1 for `111001`) is shorter than the smallest overlap
 two different strings (2). `W = CC` on every Greedy counterexample instance, and there
 `W_max` is the optimum while `CC+` stays at `W`.
 
+### 6. Certify pipeline: `W_sam`, `LB_Rauzy`, `M_0` Multi-Cut, and exact BnB
+
+[certify/certify_bench_RESULTS.txt](certify/certify_bench_RESULTS.txt) and
+[certify/certify_bench_TIMINGS.txt](certify/certify_bench_TIMINGS.txt).
+
+**1,000 random instances (`n = 3..10`, same seed as section 1):**
+All six lower bounds (`W`, `W_max`, `W_comp`, `W_sam`, `LB_Rauzy`, `AP_open`) hold
+`<= OPT` on `1,000 / 1,000`.
+
+| Metric | Count (of 1,000) |
+|---|---:|
+| `W_sam == W_max` | 435 |
+| `LB_Rauzy > W_max` | 38 |
+| `AP_open > W_max` | 26 |
+| `2-approx + rot + Or-Opt == OPT` | 969 |
+| `Greedy + rot + Or-Opt == OPT` | 963 |
+| `M_0` Multi-Cut `== OPT` | 995 |
+| Best of the three heuristics `== OPT` | 1,000 |
+| Certified 0% gap via `W_max` alone | 744 |
+| Certified 0% gap via `max(W_max, W_comp, LB_Rauzy, AP_open)` | 838 |
+| Certified 0% gap with `--exact` BnB (`1,791` total nodes) | 1,000 |
+
+**Multi-scale periodic staircases (`DualStair(M)`):** `LB_Rauzy` matches exact `OPT = 6M`
+directly where `W_max`, `W_comp`, and `AP_open` all stop at `4M + 2`:
+
+| `M` | `n` | `W` | `W_max` | `W_comp` | `AP_open` | `LB_Rauzy` | `M_0` Multi-Cut | Gap |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 5 | 17 | 17 | 22 | 22 | 22 | **30** | **30** | 0% |
+| 8 | 26 | 26 | 34 | 34 | 34 | **48** | **48** | 0% |
+| 12 | 38 | 38 | 50 | 50 | 50 | **72** | **72** | 0% |
+| 15 | 47 | 47 | 62 | 62 | 62 | **90** | **90** | 0% |
+
+**Local-search and single-cut traps:**
+- On the `3/2` local-search trap (`k = 3..8`, `OPT = 4k + 3`), both `2-approx + Or-Opt+`
+  and `Greedy + Or-Opt+` stall at `6k + 2` (`20, 26, 32, 38, 44, 50`). `M_0` Multi-Cut
+  hits exact `OPT` (`15, 19, 23, 27, 31, 35`) on all 6, and `--exact` BnB proves each
+  in 1 node.
+- On the `U5(r)` tandem-repeat flank trap (`r = 10, 20, 50`), Greedy outputs `157, 297, 717`
+  against exact `OPT = 92, 162, 372`; `M_0` Multi-Cut (with zero local search) outputs
+  `92, 162, 372` on all 3.
+
+**Linear-memory `O(L)` compact scaling (`W_sam + LB_Rauzy + Aho-Corasick Greedy + verify`):**
+Inputs up to `10^6` bytes and `180.5M` distinct substrings run without building a full
+substring trie:
+
+| Instance | `n_req` | Bytes | Distinct substrings | SAM states | `W_sam` | `LB_Rauzy` | `Gr+rot` | Ratio | Total time |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `rand_n1000_L100` | 1,000 | 100,000 | 4,330,155 | 149,488 | 95,424 | 89,085 | 95,425 | 1.0000x | 60.0 ms |
+| `rand_n10000_L100` | 10,000 | 1,000,000 | 41,779,039 | 1,469,806 | **938,132** | 874,490 | **938,132** | **1.0000x** | 845.4 ms |
+| `vntr_n200_L1000` | 200 | 200,000 | 17,411,549 | 210,132 | 19,840 | 19,825 | 19,880 | 1.0020x | 61.7 ms |
+| `vntr_n500_L2000` | 500 | 1,000,000 | 180,539,617 | 1,055,651 | 99,580 | **99,627** | 99,700 | 1.0007x | 418.4 ms |
+| `vntr_n1000_L1000` | 997 | 997,000 | 90,506,194 | 1,049,464 | **99,440** | 99,409 | **99,440** | **1.0000x** | 365.6 ms |
+
 ## Limits
 
-- **The local search has no guarantee of its own.** The fuzzer finds 5-string instances
-  where trim + Or-Opt stops 43% above optimal. The factor 2 always holds; "near optimal"
-  is an observation about these benchmarks.
-- **The certificate can be loose.** `W_max` equals OPT on 744 of 1,000 small instances,
-  and the fuzzer drives the bound down to 0.654 of OPT. A ratio above 1 means "not proven",
-  not "not optimal".
-- **Memory and time grow with the number of distinct substrings.** That is up to quadratic
-  in the total input length. The largest instance here has 28,335 input characters and
-  1,313,079 substrings and takes 4.6 minutes. This is a reference implementation, not an assembler.
-- **Greedy reaches 2.4x only in the limit.** At the sizes tested here the adversarial
-  Greedy run is 1.65x to 2.12x of optimal.
-- **The exact solver stops at 18 strings.**
-- The DNA instances are synthetic and error-free.
+- **Worst-case 2x guarantee applies only when the 2-approximation runs.** The full-trie
+  2-approximation (`src/solver.rs`) stores every distinct substring (up to `O(sum |s_i|^2)`
+  memory). In `--compact` mode (or when `sum |s_i|^2 / 2 > 2.5M`), `scs-certify` skips
+  the full-trie 2-approximation and relies on the per-instance certificate
+  `|superstring| / max(W_sam, LB_Rauzy, AP_open)` instead.
+- **Local search and `M_0` Multi-Cut have no standalone worst-case guarantee.** The fuzzer
+  finds 5-string instances where trim + Or-Opt stops 43% above optimal.
+- **Lower-bound certificates can be loose.** `W_sam` can be strictly weaker than `W_max`
+  on short strings (`435/1,000` exact matches in section 6). `LB_Rauzy` counts each
+  distinct `m`-mer once, so it loosens on forced-multiplicity shared repeats and on short
+  variable-length string tables. A ratio above 1 means "not proven", not "not optimal".
+- **Exact solvers have practical size limits.** Held-Karp DP stops at `n = 18`. Exact ATSP
+  BnB (`--exact`) is capped at `n <= 400` and bounded by node/time limits; instances with
+  large AP relaxation gaps can exhaust the budget without closing the gap.
+- **Unidirectional exact SCS only.** This tool solves exact, single-strand Shortest Common
+  Superstring. It is not a noisy long-read genome assembler and does not handle reverse
+  complements or sequencing errors.
 
 ## Layout
 
@@ -184,8 +270,8 @@ committed output.
 
 ## Other implementations
 
-This is a small reference implementation that stores every distinct substring. If you want
-speed or a machine-checked artifact, look at these (descriptions from their READMEs):
+Other implementations of the September 24, 2026 2-approximation (descriptions from their
+READMEs):
 
 - [rob-p/practical-scs-2opt](https://github.com/rob-p/practical-scs-2opt), Rust and Python:
   computes the counts on prefixes and suffixes only and reports inputs of 10^7 characters in seconds.
@@ -194,13 +280,9 @@ speed or a machine-checked artifact, look at these (descriptions from their READ
 - [buberlo/veriscs](https://github.com/buberlo/veriscs), an executable packaging of the Lean proof
   in [openai/math](https://github.com/openai/math).
 
-All of them report the paper's bound `W`. What this repository adds is `W_max`, the comparison
-with the cycle cover bound, and the instance families in `tests/witnesses.rs`.
-
-`W_max` does not need the full substring table. Write `u(s)` for the number of up edges into
-`s` in the paper's base graph. The level sum at length `l` equals the sum of `u(s)` over all
-`s` of length at least `l`, so `W_max` is one pass over the up-edge counts that a compact
-implementation already holds (`w_max_from_up_edge_counts` in `tests/witnesses.rs`).
+This repository focuses on per-instance optimality certification (`W_max`, `W_comp`,
+`W_sam`, `LB_Rauzy`, `AP_open`, and `--exact` ATSP BnB), `M_0` Multi-Cut, linear-time
+containment verification, and committed reproducible benchmarks.
 
 ## License
 
