@@ -177,3 +177,81 @@ fn sam_linear_lower_bound_invariants() {
     }
     assert!(eq_wmax >= 100, "W_sam matched W_max on only {}/300", eq_wmax);
 }
+
+#[test]
+fn linear_preprocess_and_greedy_invariants() {
+    use scs2approx::linear::{preprocess_linear, solve_greedy_linear};
+    let mut rng = Rng::new(789);
+    for i in 0..250 {
+        let alpha: &[u8] = [&b"01"[..], &b"abc"[..], &b"ACGT"[..]][i % 3];
+        // Build raw strings WITH duplicates and substrings before preprocess
+        let n = 4 + rng.gen_range(12);
+        let mut raw = Vec::with_capacity(n);
+        for _ in 0..n {
+            let ln = 2 + rng.gen_range(9);
+            raw.push((0..ln).map(|_| alpha[rng.gen_range(alpha.len())]).collect::<Vec<u8>>());
+        }
+        let p_ref = preprocess(&raw);
+        let p_lin = preprocess_linear(&raw);
+        assert_eq!(p_lin, p_ref, "preprocess_linear mismatch on case {}", i);
+        let (sup, ord) = solve_greedy_linear(&p_lin);
+        assert_eq!(ord.len(), p_lin.len());
+        for s in &raw {
+            assert!(contains_subslice(&sup, s), "linear greedy missing input string");
+        }
+        assert!(scs2approx::linear::verify_all_contained_linear(&sup, &raw).is_ok());
+        if sup.len() > 1 {
+            // Negative control: dropping the last byte must fail AC containment unless all strings still occur
+            let trunc = &sup[..sup.len() - 1];
+            let ref_ok = raw.iter().all(|s| contains_subslice(trunc, s));
+            assert_eq!(scs2approx::linear::verify_all_contained_linear(trunc, &raw).is_ok(), ref_ok);
+        }
+        if p_lin.len() <= 14 && !p_lin.is_empty() {
+            let opt = solve_exact_dp(&p_lin);
+            assert!(sup.len() >= opt);
+        }
+    }
+}
+
+#[test]
+fn exact_bnb_matches_held_karp_and_rejects_corrupted_dual() {
+    use scs2approx::bnb::{hungarian_full, solve_exact_bnb, verify_ap_dual};
+    let mut rng = Rng::new(321);
+    let mut checked = 0usize;
+    while checked < 200 {
+        let alpha: &[u8] = [&b"01"[..], &b"abc"[..], &b"ACGT"[..]][checked % 3];
+        let s = random_instance(&mut rng, alpha, 3, 10, 3, 9);
+        if s.len() < 2 {
+            continue;
+        }
+        checked += 1;
+        let opt = solve_exact_dp(&s);
+        let bnb = solve_exact_bnb(&s, None, 20_000, 2000.0);
+        assert!(bnb.proven_optimal, "BnB did not prove optimal on small inst {:?}", s);
+        assert_eq!(bnb.best_len, opt, "BnB best_len {} != OPT {} on {:?}", bnb.best_len, opt, s);
+        assert_eq!(bnb.final_lb, opt, "BnB final_lb {} != OPT {}", bnb.final_lb, opt);
+        let sup = bnb.superstring.expect("missing superstring");
+        assert_eq!(sup.len(), opt);
+        for x in &s {
+            assert!(contains_subslice(&sup, x));
+        }
+    }
+    // Also solve the 3/2 local-search trap k=6 (where both 2-approx+Or-Opt and Greedy+Or-Opt stall at 38)
+    let trap = inst(&[
+        "01111110",
+        "10111110",
+        "111110111111111111",
+        "111111011111111111",
+        "1111111111011111",
+        "1111111111101111",
+    ]);
+    let res = solve_exact_bnb(&trap, None, 10_000, 1000.0);
+    assert!(res.proven_optimal && res.best_len == 27 && res.final_lb == 27);
+
+    // Negative control: corrupted AP dual potential must fail verify_ap_dual
+    let cost = vec![vec![1i64 << 45, 0, 0], vec![4, 1i64 << 45, 2], vec![5, 3, 1i64 << 45]];
+    let (val, _, _, mut u, v) = hungarian_full(&cost).unwrap();
+    assert!(verify_ap_dual(&cost, &u, &v, val).is_ok());
+    u[0] += 1;
+    assert!(verify_ap_dual(&cost, &u, &v, val).is_err());
+}

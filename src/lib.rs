@@ -22,11 +22,13 @@
 //! assert!(sol.superstring.len() <= 2 * sol.w);
 //! ```
 
+pub mod bnb;
 pub mod counts;
 pub mod exact;
 pub mod greedy;
 pub mod improve;
 pub mod instances;
+pub mod linear;
 pub mod rng;
 pub mod sam;
 pub mod solver;

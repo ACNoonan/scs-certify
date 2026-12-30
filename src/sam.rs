@@ -12,7 +12,7 @@
 
 use std::collections::VecDeque;
 
-use crate::strings::preprocess;
+use crate::linear::preprocess_linear;
 
 #[derive(Debug, Clone, Copy)]
 pub struct SamBounds {
@@ -112,7 +112,12 @@ fn sam_extend(states: &mut Vec<SamState>, p_in: u32, ch: u8) -> u32 {
 /// Computes `W_sam` in O(L) memory and O(L) time (where L = total length of preprocessed strings).
 /// Always satisfies `w_sam <= W_max <= OPT`.
 pub fn compute_w_sam(strings: &[Vec<u8>]) -> SamBounds {
-    let req = preprocess(strings);
+    let req = preprocess_linear(strings);
+    compute_w_sam_preprocessed(&req)
+}
+
+/// Computes `W_sam` on an already substring-free slice `req` in O(L) memory and O(L) time.
+pub fn compute_w_sam_preprocessed(req: &[Vec<u8>]) -> SamBounds {
     if req.is_empty() {
         return SamBounds {
             n_states: 1,
@@ -130,7 +135,7 @@ pub fn compute_w_sam(strings: &[Vec<u8>]) -> SamBounds {
     trie_next.push(Vec::new());
     trie_req.push(false);
 
-    for s in &req {
+    for s in req {
         let mut u = 0usize;
         for &b in s {
             let found = trie_next[u].iter().find(|&&(c, _)| c == b).map(|&(_, v)| v);

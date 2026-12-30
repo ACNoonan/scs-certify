@@ -1,10 +1,18 @@
 //! `scs-certify`: zero-dependency Shortest Common Superstring solver with exact per-instance
-//! optimality certificate.
+//! optimality certificate, linear-memory O(L) compact mode, and pure-Rust exact branch-and-bound.
 //!
-//! Uses a verified portfolio: `2-approx + trim + O(n) cyclic cut + Or-Opt` plus fast `O(n^2)`
-//! `Greedy + Or-Opt` fallback when `|T| > W_max`, and switches automatically to linear-memory
-//! `O(L)` Suffix-Automaton `W_sam` + `Greedy + Or-Opt` when `sum |s_i|^2` exceeds the full
-//! substring trie budget (so long reads / large string pools never blow RAM).
+//! Pipeline:
+//!   - Small/medium instances (`sum |s_i|^2 / 2 <= 2.5M` and `n_req <= 3500`):
+//!     `2-approx + trim + O(n) cyclic cut + Or-Opt`, plus fast `O(n^2)` `Greedy + Or-Opt` and
+//!     `W_comp` fallback when `|T| > W_max`.
+//!   - Huge/long instances (`--compact` or exceeding full-trie budget):
+//!     strictly `O(L)` linear-memory pipeline (`preprocess_linear` + `W_sam` + `solve_greedy_linear`
+//!     + `O(n)` cyclic cut, plus `Or-Opt` when `n_req <= 1500`).
+//!   - Optional `--exact`: zero-dependency exact-integer Carpaneto-Toth ATSP Branch-and-Bound
+//!     (`solve_exact_bnb`) when `|T| > lb` and `n_req <= 400`, tightening `lb` AND upgrading
+//!     `superstring` whenever a strictly shorter tour is found.
+//!   - Every output is verified in O(L + |T|) time (`verify_all_contained_linear`) to contain
+//!     100% of raw input strings, and gap ratios are computed in exact `u128` arithmetic.
 
 use std::env;
 use std::fs;
@@ -12,13 +20,14 @@ use std::io::{self, Read};
 use std::process;
 use std::time::Instant;
 
+use scs2approx::bnb::solve_exact_bnb;
 use scs2approx::counts::compute_w_comp;
 use scs2approx::exact::solve_exact_dp;
 use scs2approx::greedy::{solve_greedy, solve_greedy_fast};
-use scs2approx::improve::{best_cyclic_rotation, improve_or_opt, trim_superstring};
-use scs2approx::sam::compute_w_sam;
+use scs2approx::improve::{best_cyclic_rotation, improve_or_opt, merge_order, trim_superstring};
+use scs2approx::linear::{preprocess_linear, solve_greedy_linear, verify_all_contained_linear};
+use scs2approx::sam::compute_w_sam_preprocessed;
 use scs2approx::solver::solve_scs_2approx;
-use scs2approx::strings::{contains_subslice, preprocess};
 
 const FULL_TRIE_BUDGET: u128 = 2_500_000;
 
@@ -82,6 +91,7 @@ struct CertResult {
     superstring: Vec<u8>,
     mode: &'static str,
     winner: &'static str,
+    lb_source: &'static str,
     n_raw: usize,
     n_req: usize,
     v_or_sam_size: usize,
@@ -91,6 +101,8 @@ struct CertResult {
     lb: usize,
     len_2a: Option<usize>,
     len_groo: Option<usize>,
+    bnb_nodes: usize,
+    bnb_ms: f64,
     ms: f64,
     req: Vec<Vec<u8>>,
 }
@@ -102,10 +114,8 @@ fn verify_exact(
     lb: usize,
     raw_2a_len: Option<usize>,
 ) -> Result<(), String> {
-    for (i, r) in raw_reads.iter().enumerate() {
-        if !contains_subslice(superstring, r) {
-            return Err(format!("Containment check failed: input string #{} missing", i));
-        }
+    if let Err(idx) = verify_all_contained_linear(superstring, raw_reads) {
+        return Err(format!("Containment check failed: input string #{} missing", idx));
     }
     if w > lb {
         return Err(format!("Invalid bound: W ({}) > LB ({})", w, lb));
@@ -121,14 +131,20 @@ fn verify_exact(
     Ok(())
 }
 
-fn certify_reads(raw_reads: &[Vec<u8>], run_greedy: bool, force_compact: bool) -> Result<CertResult, String> {
+fn certify_reads(
+    raw_reads: &[Vec<u8>],
+    run_greedy: bool,
+    force_compact: bool,
+    use_exact: bool,
+) -> Result<CertResult, String> {
     let t0 = Instant::now();
-    let req = preprocess(raw_reads);
+    let req = preprocess_linear(raw_reads);
     if req.is_empty() {
         return Ok(CertResult {
             superstring: Vec::new(),
             mode: "empty",
             winner: "empty",
+            lb_source: "empty",
             n_raw: raw_reads.len(),
             n_req: 0,
             v_or_sam_size: 0,
@@ -138,6 +154,8 @@ fn certify_reads(raw_reads: &[Vec<u8>], run_greedy: bool, force_compact: bool) -
             lb: 0,
             len_2a: Some(0),
             len_groo: Some(0),
+            bnb_nodes: 0,
+            bnb_ms: 0.0,
             ms: 0.0,
             req,
         });
@@ -147,76 +165,117 @@ fn certify_reads(raw_reads: &[Vec<u8>], run_greedy: bool, force_compact: bool) -
         .iter()
         .map(|s| (s.len() as u128) * (s.len() as u128 + 1) / 2)
         .sum();
-    let use_compact = force_compact || est_sub > FULL_TRIE_BUDGET;
+    let use_compact = force_compact || est_sub > FULL_TRIE_BUDGET || req.len() > 3500;
 
-    if use_compact {
-        let sam = compute_w_sam(&req);
-        let gr = solve_greedy_fast(&req);
-        let (_, gord) = trim_superstring(&gr, &req);
-        let grot = best_cyclic_rotation(&gord);
-        let oo_passes = if req.len() > 2500 { 2 } else { 20 };
-        let (groo, _) = improve_or_opt(&grot, 3, oo_passes);
-        verify_exact(&groo, raw_reads, sam.w_sam_1, sam.w_sam, None)?;
-        return Ok(CertResult {
-            superstring: groo.clone(),
-            mode: "compact_sam",
-            winner: "greedy+rot+oropt",
-            n_raw: raw_reads.len(),
-            n_req: req.len(),
-            v_or_sam_size: sam.n_states,
-            w: sam.w_sam_1,
-            w_max: sam.w_sam,
-            w_comp: sam.w_sam,
-            lb: sam.w_sam,
-            len_2a: None,
-            len_groo: Some(groo.len()),
-            ms: t0.elapsed().as_secs_f64() * 1000.0,
-            req,
-        });
-    }
+    let (mut best_s, mode, mut winner, v_or_sam_size, w, w_max, w_comp, mut lb, mut lb_source, len_2a, len_groo, raw_2a_len) =
+        if use_compact {
+            let sam = compute_w_sam_preprocessed(&req);
+            let (_, gord) = solve_greedy_linear(&req);
+            let grot = best_cyclic_rotation(&gord);
+            let sol = if req.len() <= 1500 {
+                let (oo, _) = improve_or_opt(&grot, 3, 20);
+                oo
+            } else {
+                merge_order(&grot)
+            };
+            let sl = sol.len();
+            (
+                sol,
+                "compact_linear_sam",
+                if req.len() <= 1500 { "linear_greedy+rot+oropt" } else { "linear_greedy+rot" },
+                sam.n_states,
+                sam.w_sam_1,
+                sam.w_sam,
+                sam.w_sam,
+                sam.w_sam,
+                "W_sam",
+                None,
+                Some(sl),
+                None,
+            )
+        } else {
+            let res = solve_scs_2approx(&req);
+            let (_, ord2a) = trim_superstring(&res.superstring, &req);
+            let rot2a = best_cyclic_rotation(&ord2a);
+            let oo_passes = if req.len() > 2000 { 2 } else { 50 };
+            let (sol_2a, _) = improve_or_opt(&rot2a, 3, oo_passes);
 
-    let res = solve_scs_2approx(&req);
-    let (_, ord2a) = trim_superstring(&res.superstring, &req);
-    let rot2a = best_cyclic_rotation(&ord2a);
-    let oo_passes = if req.len() > 2500 { 2 } else { 50 };
-    let (sol_2a, _) = improve_or_opt(&rot2a, 3, oo_passes);
+            let mut best = sol_2a.clone();
+            let mut win = "2approx+rot+oropt";
+            let mut lg = None;
 
-    let (mut best_s, mut winner) = (sol_2a.clone(), "2approx+rot+oropt");
-    let mut len_groo = None;
+            if run_greedy && best.len() > res.w_max {
+                let gr = solve_greedy_fast(&req);
+                let (_, gord) = trim_superstring(&gr, &req);
+                let grot = best_cyclic_rotation(&gord);
+                let (groo, _) = improve_or_opt(&grot, 3, oo_passes);
+                lg = Some(groo.len());
+                if groo.len() < best.len() {
+                    best = groo;
+                    win = "greedy+rot+oropt";
+                }
+            }
 
-    if run_greedy && req.len() <= 3500 && best_s.len() > res.w_max {
-        let gr = solve_greedy_fast(&req);
-        let (_, gord) = trim_superstring(&gr, &req);
-        let grot = best_cyclic_rotation(&gord);
-        let (groo, _) = improve_or_opt(&grot, 3, oo_passes);
-        len_groo = Some(groo.len());
-        if groo.len() < best_s.len() {
-            best_s = groo;
-            winner = "greedy+rot+oropt";
+            let wc = if best.len() > res.w_max {
+                compute_w_comp(&req)
+            } else {
+                res.w_max
+            };
+            let best_lb = res.w_max.max(wc);
+            let src = if wc > res.w_max { "W_comp" } else { "W_max" };
+            (
+                best,
+                "full_2approx",
+                win,
+                res.v_size,
+                res.w_bound,
+                res.w_max,
+                wc,
+                best_lb,
+                src,
+                Some(sol_2a.len()),
+                lg,
+                Some(res.superstring.len()),
+            )
+        };
+
+    // Optional zero-dependency pure-Rust exact Carpaneto-Toth ATSP Branch-and-Bound
+    let mut bnb_nodes = 0usize;
+    let mut bnb_ms = 0.0f64;
+    if use_exact && best_s.len() > lb && req.len() <= 400 {
+        let bnb = solve_exact_bnb(&req, Some(best_s.len()), 50_000, 5000.0);
+        bnb_nodes = bnb.nodes;
+        bnb_ms = bnb.ms;
+        if let Some(sup) = bnb.superstring {
+            if sup.len() < best_s.len() {
+                best_s = sup;
+                winner = "exact_bnb";
+            }
+        }
+        if bnb.final_lb > lb {
+            lb = bnb.final_lb;
+            lb_source = if bnb.proven_optimal { "exact_bnb" } else { "bnb_dual_lb" };
         }
     }
 
-    let w_comp = if best_s.len() > res.w_max {
-        compute_w_comp(&req)
-    } else {
-        res.w_max
-    };
-    let lb = res.w_max.max(w_comp);
-    verify_exact(&best_s, raw_reads, res.w_bound, lb, Some(res.superstring.len()))?;
+    verify_exact(&best_s, raw_reads, w, lb, raw_2a_len)?;
 
     Ok(CertResult {
         superstring: best_s,
-        mode: "full_2approx",
+        mode,
         winner,
+        lb_source,
         n_raw: raw_reads.len(),
         n_req: req.len(),
-        v_or_sam_size: res.v_size,
-        w: res.w_bound,
-        w_max: res.w_max,
+        v_or_sam_size,
+        w,
+        w_max,
         w_comp,
         lb,
-        len_2a: Some(sol_2a.len()),
+        len_2a,
         len_groo,
+        bnb_nodes,
+        bnb_ms,
         ms: t0.elapsed().as_secs_f64() * 1000.0,
         req,
     })
@@ -227,20 +286,35 @@ fn self_test() {
         .iter()
         .map(|s| s.as_bytes().to_vec())
         .collect();
-    let req = preprocess(&reads);
+    let req = preprocess_linear(&reads);
     let opt = solve_exact_dp(&req);
-    let c = certify_reads(&reads, true, false).expect("full self-test failed");
-    let c_sam = certify_reads(&reads, true, true).expect("compact SAM self-test failed");
+    let c = certify_reads(&reads, true, false, false).expect("full self-test failed");
+    let c_sam = certify_reads(&reads, true, true, false).expect("compact SAM self-test failed");
     assert_eq!(c.superstring.len(), opt);
     assert_eq!(c.lb, opt);
     assert_eq!(c_sam.superstring.len(), opt);
     assert_eq!(c_sam.lb, opt);
     assert_eq!(solve_greedy_fast(&req), solve_greedy(&req, 0));
 
+    // Exact BnB on the 3/2 local-search trap k=6 (2a=38, gr+oo=38, OPT=27)
+    let trap: Vec<Vec<u8>> = [
+        "01111110", "10111110", "111110111111111111",
+        "111111011111111111", "1111111111011111", "1111111111101111",
+    ]
+    .iter()
+    .map(|s| s.as_bytes().to_vec())
+    .collect();
+    let c_exact = certify_reads(&trap, true, false, true).expect("exact BnB self-test failed");
+    assert_eq!(c_exact.superstring.len(), 27);
+    assert_eq!(c_exact.lb, 27);
+
     // Negative controls
     assert!(verify_exact(&c.superstring, &reads, c.w, c.lb + 1, c.len_2a).is_err());
     assert!(verify_exact(&c.superstring[..c.superstring.len() - 1], &reads, c.w, c.lb, c.len_2a).is_err());
-    eprintln!("[scs-certify SELF-TEST PASS] full OPT={}, compact SAM LB={}, negative controls rejected.", opt, c_sam.lb);
+    eprintln!(
+        "[scs-certify SELF-TEST PASS] full OPT={}, compact SAM LB={}, exact BnB trap=27 ({} nodes, {:.2}ms), negative controls rejected.",
+        opt, c_sam.lb, c_exact.bnb_nodes, c_exact.bnb_ms
+    );
 }
 
 fn main() {
@@ -249,6 +323,7 @@ fn main() {
     let mut is_json = false;
     let mut run_greedy = true;
     let mut force_compact = false;
+    let mut use_exact = false;
     let mut input_path: Option<String> = None;
 
     for a in &args {
@@ -261,8 +336,9 @@ fn main() {
             "--json" => is_json = true,
             "--no-greedy" => run_greedy = false,
             "--compact" => force_compact = true,
+            "--exact" => use_exact = true,
             "-h" | "--help" => {
-                eprintln!("Usage: scs-certify [--fasta] [--json] [--no-greedy] [--compact] [--self-test] [file]");
+                eprintln!("Usage: scs-certify [--exact] [--compact] [--fasta] [--json] [--no-greedy] [--self-test] [file]");
                 return;
             }
             _ if a.starts_with('-') => {
@@ -286,7 +362,7 @@ fn main() {
     };
 
     let reads = parse_input(&raw, is_fasta);
-    let cert = certify_reads(&reads, run_greedy, force_compact).unwrap_or_else(|e| {
+    let cert = certify_reads(&reads, run_greedy, force_compact, use_exact).unwrap_or_else(|e| {
         eprintln!("CERTIFICATION FAILED: {}", e);
         process::exit(1);
     });
@@ -305,7 +381,7 @@ fn main() {
     if is_json {
         let req_json: Vec<String> = cert.req.iter().map(|s| json_escape(s)).collect();
         println!(
-            "{{\"mode\":\"{}\",\"n_raw\":{},\"n_req\":{},\"v_size\":{},\"w\":{},\"w_max\":{},\"w_comp\":{},\"lb\":{},\"length\":{},\"len_2a\":{},\"len_groo\":{},\"winner\":\"{}\",\"certified_optimal\":{},\"exact_ratio\":\"{}/{}\",\"exact_gap\":\"{}/{}\",\"gap_pct\":{:.6},\"ms\":{:.3},\"superstring\":{},\"req\":[{}]}}",
+            "{{\"mode\":\"{}\",\"n_raw\":{},\"n_req\":{},\"v_size\":{},\"w\":{},\"w_max\":{},\"w_comp\":{},\"lb\":{},\"lb_source\":\"{}\",\"length\":{},\"len_2a\":{},\"len_groo\":{},\"winner\":\"{}\",\"bnb_nodes\":{},\"bnb_ms\":{:.3},\"certified_optimal\":{},\"exact_ratio\":\"{}/{}\",\"exact_gap\":\"{}/{}\",\"gap_pct\":{:.6},\"ms\":{:.3},\"superstring\":{},\"req\":[{}]}}",
             cert.mode,
             cert.n_raw,
             cert.n_req,
@@ -314,10 +390,13 @@ fn main() {
             cert.w_max,
             cert.w_comp,
             cert.lb,
+            cert.lb_source,
             cert.superstring.len(),
             cert.len_2a.map(|x| x.to_string()).unwrap_or_else(|| "null".into()),
             cert.len_groo.map(|x| x.to_string()).unwrap_or_else(|| "null".into()),
             cert.winner,
+            cert.bnb_nodes,
+            cert.bnb_ms,
             cert.superstring.len() == cert.lb,
             r_num,
             r_den,
@@ -343,8 +422,13 @@ fn main() {
             cert.len_2a.map(|x| x.to_string()).unwrap_or_else(|| "skipped".into()),
             cert.len_groo.map(|x| x.to_string()).unwrap_or_else(|| "skipped".into()),
         );
-        eprintln!("lower_bound:  {} (W={}, W_max={}, W_comp={})", cert.lb, cert.w, cert.w_max, cert.w_comp);
+        let bnb_note = if cert.bnb_nodes > 0 {
+            format!(", BnB={}n/{:.2}ms", cert.bnb_nodes, cert.bnb_ms)
+        } else {
+            String::new()
+        };
+        eprintln!("lower_bound:  {} via {} (W={}, W_max={}, W_comp={}{})", cert.lb, cert.lb_source, cert.w, cert.w_max, cert.w_comp, bnb_note);
         eprintln!("instance:     n_raw={}, n_req={}, states={}, time={:.2} ms", cert.n_raw, cert.n_req, cert.v_or_sam_size, cert.ms);
-        eprintln!("verified:     all {} raw input strings contained; exact integer bounds hold.", cert.n_raw);
+        eprintln!("verified:     all {} raw input strings contained (O(L+|T|) AC check); exact integer bounds hold.", cert.n_raw);
     }
 }
