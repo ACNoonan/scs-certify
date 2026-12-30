@@ -44,6 +44,7 @@ pub mod rng;
 pub mod sam;
 pub mod solver;
 pub mod strings;
+pub mod variants;
 pub mod vocab;
 
 /// A superstring together with the certificate that bounds how far it is from optimal.

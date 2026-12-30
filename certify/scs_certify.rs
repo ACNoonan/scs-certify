@@ -35,6 +35,9 @@ use scs2approx::multicut::solve_m0_multicut_preprocessed;
 use scs2approx::rauzy::compute_lb_rauzy;
 use scs2approx::sam::build_sam_model;
 use scs2approx::solver::solve_scs_2approx;
+use scs2approx::variants::{
+    certify_cyclic, certify_rc, verify_all_contained_cyclic, verify_all_contained_rc,
+};
 
 const FULL_TRIE_BUDGET: u128 = 2_500_000;
 
@@ -645,11 +648,30 @@ fn self_test() {
     let fa_out = format_fasta("scs-certify length=6 lb=6 gap=0.0000%", &c_km.superstring);
     assert!(fa_out.starts_with(b">scs-certify "));
 
+    // Variant self-tests: Cyclic SCS (--cyclic) and DNA SCS-RC (--rc) + negative controls
+    let tri_cyc: Vec<Vec<u8>> = ["AAACC", "CCGGG", "GGGAA"]
+        .iter()
+        .map(|s| s.as_bytes().to_vec())
+        .collect();
+    let cc = certify_cyclic(&tri_cyc, true, true).expect("cyclic self-test failed");
+    assert_eq!(cc.superstring.len(), 8); // AAACCGGG wraps cyclically with OPT_cyc=8 < OPT_open=10
+    assert_eq!(cc.lb, 8);
+    assert!(verify_all_contained_cyclic(&cc.superstring[..cc.superstring.len() - 1], &tri_cyc).is_err());
+
+    let rc_reads: Vec<Vec<u8>> = ["AAAACCCC", "AAAAGGGG"] // rc(AAAAGGGG) = CCCCTTTT -> OPT_RC = 12 < OPT_open = 16
+        .iter()
+        .map(|s| s.as_bytes().to_vec())
+        .collect();
+    let cr = certify_rc(&rc_reads, true, true).expect("rc self-test failed");
+    assert_eq!(cr.superstring.len(), 12);
+    assert_eq!(cr.lb, 12);
+    assert!(verify_all_contained_rc(&cr.superstring[..cr.superstring.len() - 1], &rc_reads).is_err());
+
     // Negative controls
     assert!(verify_exact(&c.superstring, &reads, c.w, c.lb + 1, c.len_2a).is_err());
     assert!(verify_exact(&c.superstring[..c.superstring.len() - 1], &reads, c.w, c.lb, c.len_2a).is_err());
     eprintln!(
-        "[scs-certify SELF-TEST PASS] full OPT={}, compact SAM LB={}, DualStair LB_Rauzy={} (> W_max={}), U5(20) compact={}, exact BnB trap=27 ({} nodes, {:.2}ms), FASTQ/k-mer OK, negative controls rejected.",
+        "[scs-certify SELF-TEST PASS] full OPT={}, compact SAM LB={}, DualStair LB_Rauzy={} (> W_max={}), U5(20) compact={}, exact BnB trap=27 ({} nodes, {:.2}ms), Cyclic=8, DNA-RC=12, FASTQ/k-mer OK, negative controls rejected.",
         opt, c_sam.lb, c_dual.lb_rauzy, dual_w_max, c_u5.superstring.len(), c_exact.bnb_nodes, c_exact.bnb_ms
     );
 }
@@ -673,6 +695,8 @@ fn main() {
     let mut run_multicut = true;
     let mut force_compact = false;
     let mut use_exact = false;
+    let mut use_cyclic = false;
+    let mut use_rc = false;
     let mut kmer_k: Option<usize> = None;
     let mut acgt_only = false;
     let mut input_path: Option<String> = None;
@@ -711,6 +735,8 @@ fn main() {
             "--no-multicut" => run_multicut = false,
             "--compact" => force_compact = true,
             "--exact" => use_exact = true,
+            "--cyclic" => use_cyclic = true,
+            "--rc" => use_rc = true,
             "-o" | "--out" => {
                 idx += 1;
                 if idx >= args.len() {
@@ -728,7 +754,7 @@ fn main() {
                 out_fasta_path = Some(args[idx].clone());
             }
             "-h" | "--help" => {
-                eprintln!("Usage: scs-certify [--exact] [--compact] [--fasta|--fastq] [--kmers <k>] [--acgt] [--json] [--out <file>] [--out-fasta <file>] [--no-greedy] [--no-multicut] [--self-test] [file]");
+                eprintln!("Usage: scs-certify [--cyclic|--rc] [--exact] [--compact] [--fasta|--fastq] [--kmers <k>] [--acgt] [--json] [--out <file>] [--out-fasta <file>] [--no-greedy] [--no-multicut] [--self-test] [file]");
                 return;
             }
             _ if a.starts_with('-') => {
@@ -766,6 +792,145 @@ fn main() {
             .collect(),
         None => parsed,
     };
+    if use_cyclic && use_rc {
+        eprintln!("--cyclic and --rc cannot be combined yet; choose one variant at a time");
+        process::exit(2);
+    }
+
+    if use_cyclic {
+        let cert = certify_cyclic(&reads, run_multicut, use_exact).unwrap_or_else(|e| {
+            eprintln!("CYCLIC CERTIFICATION FAILED: {}", e);
+            process::exit(1);
+        });
+        let len = cert.superstring.len() as u128;
+        let lb = cert.lb as u128;
+        let (r_num, r_den, g_num, g_den, gap_pct) = if lb == 0 {
+            (1u128, 1u128, 0u128, 1u128, 0.0)
+        } else {
+            let g1 = gcd_u128(len, lb);
+            let diff = len - lb;
+            let g2 = gcd_u128(diff, lb);
+            (len / g1, lb / g1, diff / g2, lb / g2, 100.0 * (diff as f64) / (lb as f64))
+        };
+        if let Some(ref p) = out_path {
+            fs::write(p, &cert.superstring).unwrap_or_else(|e| {
+                eprintln!("Failed to write {}: {}", p, e);
+                process::exit(1);
+            });
+        }
+        if let Some(ref p) = out_fasta_path {
+            let hdr = format!(
+                "scs-certify variant=cyclic length={} lb={} lb_source={} gap={:.4}%",
+                cert.superstring.len(), cert.lb, cert.lb_source, gap_pct
+            );
+            fs::write(p, format_fasta(&hdr, &cert.superstring)).unwrap_or_else(|e| {
+                eprintln!("Failed to write {}: {}", p, e);
+                process::exit(1);
+            });
+        }
+        let opt_json = |v: Option<usize>| v.map(|x| x.to_string()).unwrap_or_else(|| "null".into());
+        let opt_txt = |v: Option<usize>| v.map(|x| x.to_string()).unwrap_or_else(|| "n/a".into());
+        if is_json {
+            println!(
+                "{{\"variant\":\"cyclic\",\"n_raw\":{},\"n_req\":{},\"w_sam_1\":{},\"cc_cyc\":{},\"lb\":{},\"lb_source\":\"{}\",\"length\":{},\"winner\":\"{}\",\"bnb_nodes\":{},\"bnb_ms\":{:.3},\"certified_optimal\":{},\"exact_ratio\":\"{}/{}\",\"exact_gap\":\"{}/{}\",\"gap_pct\":{:.6},\"ms\":{:.3},\"superstring\":{}}}",
+                cert.n_raw, cert.n_req, cert.w_sam_1, opt_json(cert.cc_cyc), cert.lb, cert.lb_source,
+                cert.superstring.len(), cert.winner, cert.bnb_nodes, cert.bnb_ms,
+                cert.superstring.len() == cert.lb, r_num, r_den, g_num, g_den, gap_pct, cert.ms,
+                json_escape(&cert.superstring)
+            );
+        } else {
+            if out_path.is_none() && out_fasta_path.is_none() {
+                println!("{}", String::from_utf8_lossy(&cert.superstring));
+            }
+            let status = if cert.superstring.len() == cert.lb {
+                "CERTIFIED OPTIMAL (0% gap)".to_string()
+            } else {
+                format!("CERTIFIED <= {:.4}% above OPT (exact gap {}/{}, ratio {}/{})", gap_pct, g_num, g_den, r_num, r_den)
+            };
+            eprintln!("status:       {} [variant=cyclic]", status);
+            eprintln!("length:       {} (winner: {})", cert.superstring.len(), cert.winner);
+            let bnb_note = if cert.bnb_nodes > 0 {
+                format!(", BnB={}n/{:.2}ms", cert.bnb_nodes, cert.bnb_ms)
+            } else {
+                String::new()
+            };
+            eprintln!(
+                "lower_bound:  {} via {} (W_sam_1={}, CC_cyc={}{})",
+                cert.lb, cert.lb_source, cert.w_sam_1, opt_txt(cert.cc_cyc), bnb_note
+            );
+            eprintln!("instance:     n_raw={}, n_req={}, time={:.2} ms", cert.n_raw, cert.n_req, cert.ms);
+            eprintln!("verified:     all {} raw input strings contained cyclically; exact integer bounds hold.", cert.n_raw);
+        }
+        return;
+    }
+
+    if use_rc {
+        let cert = certify_rc(&reads, run_multicut, use_exact).unwrap_or_else(|e| {
+            eprintln!("DNA-RC CERTIFICATION FAILED: {}", e);
+            process::exit(1);
+        });
+        let len = cert.superstring.len() as u128;
+        let lb = cert.lb as u128;
+        let (r_num, r_den, g_num, g_den, gap_pct) = if lb == 0 {
+            (1u128, 1u128, 0u128, 1u128, 0.0)
+        } else {
+            let g1 = gcd_u128(len, lb);
+            let diff = len - lb;
+            let g2 = gcd_u128(diff, lb);
+            (len / g1, lb / g1, diff / g2, lb / g2, 100.0 * (diff as f64) / (lb as f64))
+        };
+        if let Some(ref p) = out_path {
+            fs::write(p, &cert.superstring).unwrap_or_else(|e| {
+                eprintln!("Failed to write {}: {}", p, e);
+                process::exit(1);
+            });
+        }
+        if let Some(ref p) = out_fasta_path {
+            let hdr = format!(
+                "scs-certify variant=dna_rc length={} lb={} lb_source={} gap={:.4}%",
+                cert.superstring.len(), cert.lb, cert.lb_source, gap_pct
+            );
+            fs::write(p, format_fasta(&hdr, &cert.superstring)).unwrap_or_else(|e| {
+                eprintln!("Failed to write {}: {}", p, e);
+                process::exit(1);
+            });
+        }
+        let opt_json = |v: Option<usize>| v.map(|x| x.to_string()).unwrap_or_else(|| "null".into());
+        let opt_txt = |v: Option<usize>| v.map(|x| x.to_string()).unwrap_or_else(|| "n/a".into());
+        if is_json {
+            println!(
+                "{{\"variant\":\"dna_rc\",\"n_raw\":{},\"n_req\":{},\"w_sam_rc\":{},\"ap_rc_lb\":{},\"lb\":{},\"lb_source\":\"{}\",\"length\":{},\"winner\":\"{}\",\"bnb_nodes\":{},\"bnb_ms\":{:.3},\"certified_optimal\":{},\"exact_ratio\":\"{}/{}\",\"exact_gap\":\"{}/{}\",\"gap_pct\":{:.6},\"ms\":{:.3},\"superstring\":{}}}",
+                cert.n_raw, cert.n_req, cert.w_sam_rc, opt_json(cert.ap_rc_lb), cert.lb, cert.lb_source,
+                cert.superstring.len(), cert.winner, cert.bnb_nodes, cert.bnb_ms,
+                cert.superstring.len() == cert.lb, r_num, r_den, g_num, g_den, gap_pct, cert.ms,
+                json_escape(&cert.superstring)
+            );
+        } else {
+            if out_path.is_none() && out_fasta_path.is_none() {
+                println!("{}", String::from_utf8_lossy(&cert.superstring));
+            }
+            let status = if cert.superstring.len() == cert.lb {
+                "CERTIFIED OPTIMAL (0% gap)".to_string()
+            } else {
+                format!("CERTIFIED <= {:.4}% above OPT (exact gap {}/{}, ratio {}/{})", gap_pct, g_num, g_den, r_num, r_den)
+            };
+            eprintln!("status:       {} [variant=dna_rc]", status);
+            eprintln!("length:       {} (winner: {})", cert.superstring.len(), cert.winner);
+            let bnb_note = if cert.bnb_nodes > 0 {
+                format!(", BnB={}n/{:.2}ms", cert.bnb_nodes, cert.bnb_ms)
+            } else {
+                String::new()
+            };
+            eprintln!(
+                "lower_bound:  {} via {} (W_sam_RC={}, AP_RC={}{})",
+                cert.lb, cert.lb_source, cert.w_sam_rc, opt_txt(cert.ap_rc_lb), bnb_note
+            );
+            eprintln!("instance:     n_raw={}, n_req={}, time={:.2} ms", cert.n_raw, cert.n_req, cert.ms);
+            eprintln!("verified:     all {} raw DNA reads contained on forward or RC strand; exact integer bounds hold.", cert.n_raw);
+        }
+        return;
+    }
+
     let cert = certify_reads(&reads, run_greedy, run_multicut, force_compact, use_exact).unwrap_or_else(|e| {
         eprintln!("CERTIFICATION FAILED: {}", e);
         process::exit(1);

@@ -127,7 +127,7 @@ pub fn verify_ap_dual(cost: &[Vec<i64>], u: &[i64], v: &[i64], val: i64) -> Resu
 
 /// Exact O(n^2) incremental Hungarian augmentation for one unmatched row `start_row`,
 /// preserving dual feasibility `u[i] + v[j] <= eff_cost(i, j)` for all allowed edges.
-fn augment_one_row<F>(
+pub(crate) fn augment_one_row<F>(
     n: usize,
     start_row: usize,
     eff_cost: F,
@@ -225,7 +225,7 @@ where
     true
 }
 
-fn decompose_cycles(row_match: &[usize]) -> Vec<Vec<usize>> {
+pub(crate) fn decompose_cycles(row_match: &[usize]) -> Vec<Vec<usize>> {
     let n = row_match.len();
     let mut vis = vec![false; n];
     let mut cycles = Vec::new();

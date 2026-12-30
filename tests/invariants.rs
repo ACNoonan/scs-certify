@@ -641,3 +641,131 @@ fn kmer_dbg_matches_sam_and_dp_invariants() {
         assert!(verify_all_contained_linear(trunc, &kms).is_err());
     }
 }
+
+#[test]
+fn cyclic_scs_exact_dp_bnb_and_negative_controls() {
+    use scs2approx::counts::compute_forced_counts;
+    use scs2approx::linear::preprocess_linear;
+    use scs2approx::variants::{
+        certify_cyclic, solve_exact_bnb_cyclic, solve_exact_dp_cyclic, verify_all_contained_cyclic,
+    };
+    use scs2approx::vocab::Vocab;
+
+    // 1. Hand-checked cyclic wrap strictly beats open SCS: {AB, BC, CA} -> OPT_cyc = 8 < OPT_open = 10.
+    let tri = inst(&["AAACC", "CCGGG", "GGGAA"]);
+    let opt_open = solve_exact_dp(&tri);
+    let opt_cyc = solve_exact_dp_cyclic(&tri);
+    assert_eq!(opt_open, 10);
+    assert_eq!(opt_cyc, 8);
+    let c = certify_cyclic(&tri, true, true).expect("cyclic tri failed");
+    assert_eq!(c.superstring.len(), 8);
+    assert_eq!(c.lb, 8);
+
+    // 2. Period-rule negative control: {"aabaa", "baaab"} has open W_period = 6 > OPT_cyc = 4!
+    //    ("aaab" wraps cyclically as "aaabaaab", containing both "aabaa" and "baaab").
+    //    Verifies why cyclic mode uses W_sam_1 (<= OPT_cyc), NOT W_period.
+    let per_case = inst(&["aabaa", "baaab"]);
+    let fc = compute_forced_counts(&Vocab::build(&preprocess_linear(&per_case)));
+    let opt_per_cyc = solve_exact_dp_cyclic(&per_case);
+    assert_eq!(fc.w_bound, 6);
+    assert_eq!(opt_per_cyc, 4);
+    let cp = certify_cyclic(&per_case, true, true).expect("cyclic period case failed");
+    assert_eq!(cp.superstring.len(), 4);
+    assert_eq!(cp.lb, 4);
+    assert!(cp.w_sam_1 <= 4);
+
+    // 3. Single periodic string: {"ababa"} -> OPT_cyc = 2 ("ab").
+    let single_per = inst(&["ababa"]);
+    assert_eq!(solve_exact_dp_cyclic(&single_per), 2);
+    let cs = certify_cyclic(&single_per, true, true).expect("single periodic cyclic failed");
+    assert_eq!(cs.superstring.len(), 2);
+    assert_eq!(cs.lb, 2);
+
+    // 4. Differential fuzz: 250 random binary/DNA instances verified against exact Cyclic Held-Karp DP.
+    let mut rng = Rng::new(2032);
+    for case in 0..250 {
+        let alpha: &[u8] = if case % 2 == 0 { b"01" } else { b"ACGT" };
+        let s = random_instance(&mut rng, alpha, 2, 8, 3, 9);
+        let opt = solve_exact_dp_cyclic(&s);
+        let cert = certify_cyclic(&s, true, true).expect("cyclic certify failed");
+        assert!(cert.w_sam_1 <= opt, "W_sam_1 ({}) > OPT_cyc ({}) on {:?}", cert.w_sam_1, opt, s);
+        assert!(cert.lb <= opt, "LB_cyc ({}) > OPT_cyc ({}) on {:?}", cert.lb, opt, s);
+        assert_eq!(cert.superstring.len(), opt, "exact cyclic BnB != DP on {:?}", s);
+        assert_eq!(cert.lb, opt, "exact cyclic BnB did not prove OPT on {:?}", s);
+        assert!(verify_all_contained_cyclic(&cert.superstring, &s).is_ok());
+
+        // Also test standalone solve_exact_bnb_cyclic without initial witness on first 60 cases.
+        if case < 60 {
+            let bnb = solve_exact_bnb_cyclic(&s, None, 20_000, 5000.0);
+            assert!(bnb.proven_optimal && bnb.best_len == opt && bnb.final_lb == opt);
+        }
+    }
+}
+
+#[test]
+fn dna_scs_rc_exact_dp_bnb_and_negative_controls() {
+    use scs2approx::variants::{
+        certify_rc, compute_ap_rc_lb, compute_w_sam_rc, preprocess_rc, reverse_complement,
+        solve_exact_bnb_rc, solve_exact_dp_rc, verify_all_contained_rc,
+    };
+
+    // 1. Cross-strand RC strictly beats open SCS: {AAAACCCC, AAAAGGGG} (rc(AAAAGGGG)=CCCCTTTT)
+    //    OPT_open = 16, OPT_RC = 12 ("AAAACCCCTTTT").
+    let cross = inst(&["AAAACCCC", "AAAAGGGG"]);
+    assert_eq!(solve_exact_dp(&cross), 16);
+    assert_eq!(solve_exact_dp_rc(&cross).unwrap(), 12);
+    let cr = certify_rc(&cross, true, true).expect("rc cross failed");
+    assert_eq!(cr.superstring.len(), 12);
+    assert_eq!(cr.lb, 12);
+    assert!(verify_all_contained_rc(&cr.superstring, &cross).is_ok());
+
+    // 2. Palindrome + duplicate RC handling:
+    //    {"ACGT", "ACGTTT", "AAACGT"} -> "ACGT" == rc("ACGT"), "ACGTTT" == rc("AAACGT"), OPT_RC = 6.
+    //    Adding distinct palindrome "TGCA" gives OPT_RC = 9 ("ACGTTTGCA").
+    let pal = inst(&["ACGT", "ACGTTT", "AAACGT"]);
+    assert_eq!(solve_exact_dp_rc(&pal).unwrap(), 6);
+    let cp = certify_rc(&pal, true, true).expect("rc palindrome failed");
+    assert_eq!(cp.superstring.len(), 6);
+    assert_eq!(cp.lb, 6);
+    let pal2 = inst(&["ACGT", "TGCA", "ACGTTT", "AAACGT"]);
+    assert_eq!(solve_exact_dp_rc(&pal2).unwrap(), 9);
+    let cp2 = certify_rc(&pal2, true, true).expect("rc two-palindrome failed");
+    assert_eq!(cp2.superstring.len(), 9);
+    assert_eq!(cp2.lb, 9);
+
+    // 3. Non-ACGT byte rejected cleanly (negative control).
+    assert!(certify_rc(&inst(&["ACGTN"]), true, false).is_err());
+    assert!(reverse_complement(b"ACGTZ").is_err());
+
+    // 4. Differential fuzz: 200 random DNA instances (including cross-strand & palindromes)
+    //    verified against exact Held-Karp SCS-RC DP!
+    let mut rng = Rng::new(2033);
+    let mut strict_rc_wins = 0usize;
+    for _ in 0..200 {
+        let s = random_instance(&mut rng, b"ACGT", 2, 7, 3, 8);
+        let opt_open = solve_exact_dp(&s);
+        let opt_rc = solve_exact_dp_rc(&s).unwrap();
+        assert!(opt_rc <= opt_open);
+        if opt_rc < opt_open {
+            strict_rc_wins += 1;
+        }
+        let req = preprocess_rc(&s).unwrap();
+        let w_rc = compute_w_sam_rc(&req);
+        let ap_rc = compute_ap_rc_lb(&req);
+        assert!(w_rc <= opt_rc, "W_sam_RC ({}) > OPT_RC ({}) on {:?}", w_rc, opt_rc, s);
+        assert!(ap_rc <= opt_rc, "AP_RC ({}) > OPT_RC ({}) on {:?}", ap_rc, opt_rc, s);
+
+        let cert = certify_rc(&s, true, true).expect("rc certify failed");
+        assert!(cert.lb <= opt_rc);
+        assert_eq!(cert.superstring.len(), opt_rc, "exact RC BnB != DP on {:?}", s);
+        assert_eq!(cert.lb, opt_rc, "exact RC BnB did not prove OPT on {:?}", s);
+        assert!(verify_all_contained_rc(&cert.superstring, &s).is_ok());
+    }
+    assert!(strict_rc_wins >= 40, "Expected >= 40 strict RC < open wins, got {}", strict_rc_wins);
+
+    // Standalone exact RC BnB without initial witness on a non-trivial 6-read cross-strand set.
+    let hard = inst(&["AACCTT", "AAGGTT", "CCTTGG", "TTGGCC", "GGCCAA", "TTAACC"]);
+    let opt_h = solve_exact_dp_rc(&hard).unwrap();
+    let bnb_h = solve_exact_bnb_rc(&hard, None, 20_000, 5000.0).unwrap();
+    assert!(bnb_h.proven_optimal && bnb_h.best_len == opt_h && bnb_h.final_lb == opt_h);
+}

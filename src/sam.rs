@@ -751,6 +751,43 @@ fn eval_da_tail_plus_ta(
 }
 
 impl SamModel {
+    /// Computes the exact double-stranded lower bound
+    /// `W_sam_RC = max_{1 <= l <= max_len, S_2(l) > 0} ((l - 1) + ceil(S_2(l) / 2))`
+    /// when `self` was built on `preprocess_linear(S U rc(S))`.
+    pub fn w_sam_rc_half(&self) -> usize {
+        let n_st = self.meta.len();
+        if n_st <= 1 {
+            return 0;
+        }
+        let max_len = self.meta.iter().map(|s| s.len as usize).max().unwrap_or(0);
+        if max_len == 0 {
+            return 0;
+        }
+        let mut diff = vec![0i128; max_len + 2];
+        for v in 1..n_st {
+            let lo = (self.meta[self.meta[v].link as usize].len + 1) as usize;
+            let hi = self.meta[v].len as usize;
+            let mv = self.m_sam[v] as i128;
+            if mv > 0 {
+                diff[lo] += mv;
+                diff[hi + 1] -= mv;
+            }
+        }
+        let mut cur = 0i128;
+        let mut best = 0usize;
+        for l in 1..=max_len {
+            cur += diff[l];
+            if cur > 0 {
+                let half_ceil = ((cur as usize) + 1) / 2;
+                let cand = (l - 1) + half_ceil;
+                if cand > best {
+                    best = cand;
+                }
+            }
+        }
+        best
+    }
+
     /// Applies the exact OpenAI Section 2 period rule in place on the already-built
     /// Generalized Suffix Automaton using the prefix/suffix overlap-support restriction
     /// (`O(L)` memory, zero `O(L^2)` substring enumeration) with zero-dependency
