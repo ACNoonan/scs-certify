@@ -399,3 +399,63 @@ fn bnb_rejects_invalid_initial_witness() {
     let s = inst(&["ab", "cd"]);
     let _ = solve_exact_bnb(&s, Some(b"ab"), 1000, 1000.0);
 }
+
+#[test]
+fn sam_euler_and_equal_len_fastpath_invariants() {
+    use scs2approx::improve::improve_or_opt_preprocessed;
+    use scs2approx::linear::{preprocess_linear, verify_all_contained_linear};
+    use scs2approx::sam::build_sam_model;
+
+    let mut rng = Rng::new(2028);
+    let mut checked = 0usize;
+    while checked < 500 {
+        let alpha: &[u8] = [&b"01"[..], &b"abc"[..], &b"ACGT"[..]][checked % 3];
+        let s = random_instance(&mut rng, alpha, 3, 10, 3, 9);
+        if s.len() < 2 {
+            continue;
+        }
+        checked += 1;
+        let req = preprocess_linear(&s);
+        let opt = solve_exact_dp(&req);
+        let model = build_sam_model(&req);
+        let euler = model.solve_euler(&req);
+        assert_eq!(euler.total_up_edges, model.bounds.w_sam_1);
+        assert!(euler.superstring.len() >= opt, "euler < OPT on {:?}", req);
+        assert_eq!(euler.order.len(), req.len());
+        assert!(verify_all_contained_linear(&euler.superstring, &s).is_ok());
+
+        // Fast SA-IS Or-Opt must match naive Or-Opt length and stay valid.
+        let (oo_fast, _) = improve_or_opt_preprocessed(&euler.order, 3, 10);
+        let (oo_ref, _) = improve_or_opt(&euler.order, 3, 10);
+        assert_eq!(oo_fast.len(), oo_ref.len());
+        assert!(verify_all_contained_linear(&oo_fast, &s).is_ok());
+    }
+
+    // Equal-length k-mer De Bruijn genome with repeats: Euler SAM hits exact OPT == W_sam!
+    let mut genome = Vec::new();
+    let motif = b"ACGTTGCATGCA";
+    genome.extend_from_slice(b"GGCTAACGTA");
+    genome.extend_from_slice(motif);
+    genome.extend_from_slice(b"TTACGGATCC");
+    genome.extend_from_slice(motif);
+    genome.extend_from_slice(b"CGATAGCTAG");
+    let kmers: Vec<Vec<u8>> = genome.windows(11).map(|w| w.to_vec()).collect();
+    let req_k = preprocess_linear(&kmers);
+    assert_eq!(req_k, preprocess(&kmers));
+    let model_k = build_sam_model(&req_k);
+    let euler_k = model_k.solve_euler(&req_k);
+    assert_eq!(euler_k.superstring.len(), model_k.bounds.w_sam);
+    assert!(verify_all_contained_linear(&euler_k.superstring, &kmers).is_ok());
+
+    // Equal-length negative control: dropping the last byte must be caught by exact window verifier.
+    let trunc = &euler_k.superstring[..euler_k.superstring.len() - 1];
+    assert!(verify_all_contained_linear(trunc, &kmers).is_err());
+
+    // Chukhin (r=4, P=8): Euler SAM recovers exact OPT = 698 (<= paper ub 701) without full trie!
+    let (chuk, ub, _) = counterexample_instance(4, 8);
+    let req_c = preprocess_linear(&chuk);
+    let euler_c = build_sam_model(&req_c).solve_euler(&req_c);
+    assert_eq!(euler_c.superstring.len(), 698);
+    assert!(euler_c.superstring.len() <= ub);
+    assert!(verify_all_contained_linear(&euler_c.superstring, &chuk).is_ok());
+}

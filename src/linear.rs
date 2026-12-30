@@ -4,7 +4,7 @@
 //! Together with `sam::compute_w_sam`, this gives a strictly O(L) memory pipeline
 //! capable of certifying 50,000+ reads or multi-megabyte string sets.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 use crate::improve::merge_order;
 
@@ -124,6 +124,11 @@ pub fn preprocess_linear(strings: &[Vec<u8>]) -> Vec<Vec<u8>> {
     unique.sort();
     unique.dedup();
     if unique.len() <= 1 {
+        return unique;
+    }
+    // Equal-length unique strings are automatically substring-free (no AC trie needed).
+    let first_len = unique[0].len();
+    if unique.iter().all(|s| s.len() == first_len) {
         return unique;
     }
 
@@ -307,6 +312,30 @@ pub fn verify_all_contained_linear(superstring: &[u8], raw_reads: &[Vec<u8>]) ->
     }
     let mut unique: Vec<Vec<u8>> = raw_reads.iter().filter(|s| !s.is_empty()).cloned().collect();
     if unique.is_empty() {
+        return Ok(());
+    }
+    // Equal-length fast path: check every raw read directly against the exact set of
+    // length-k windows of `superstring` (O(|superstring| + L) time, O(|superstring|) memory).
+    let k = unique[0].len();
+    if unique.iter().all(|s| s.len() == k) {
+        if superstring.len() < k {
+            for (idx, r) in raw_reads.iter().enumerate() {
+                if !r.is_empty() {
+                    return Err(idx);
+                }
+            }
+            return Ok(());
+        }
+        let n_win = superstring.len() - k + 1;
+        let mut windows: HashSet<&[u8]> = HashSet::with_capacity(n_win);
+        for i in 0..n_win {
+            windows.insert(&superstring[i..i + k]);
+        }
+        for (idx, r) in raw_reads.iter().enumerate() {
+            if !r.is_empty() && !windows.contains(r.as_slice()) {
+                return Err(idx);
+            }
+        }
         return Ok(());
     }
     unique.sort();

@@ -68,6 +68,32 @@ pub fn improve_or_opt(order: &[Vec<u8>], max_seg: usize, max_passes: usize) -> (
             }
         }
     }
+    improve_or_opt_with_ov(order, &ov, max_seg, max_passes)
+}
+
+/// Faster `improve_or_opt` for an already substring-free ordering, using `O(N + nnz)` SA-IS
+/// all-pairs overlap computation instead of `O(n^2 * r)` pairwise byte scans.
+pub fn improve_or_opt_preprocessed(
+    order: &[Vec<u8>],
+    max_seg: usize,
+    max_passes: usize,
+) -> (Vec<u8>, Vec<Vec<u8>>) {
+    let n = order.len();
+    if n <= 1 {
+        return (merge_order(order), order.to_vec());
+    }
+    let (ov_u32, _) = crate::rauzy::all_pairs_overlaps(order);
+    let ov: Vec<usize> = ov_u32.into_iter().map(|x| x as usize).collect();
+    improve_or_opt_with_ov(order, &ov, max_seg, max_passes)
+}
+
+fn improve_or_opt_with_ov(
+    order: &[Vec<u8>],
+    ov: &[usize],
+    max_seg: usize,
+    max_passes: usize,
+) -> (Vec<u8>, Vec<Vec<u8>>) {
+    let n = order.len();
     let mut seq: Vec<usize> = (0..n).collect();
     let mut cur_ov: usize = (0..n - 1).map(|k| ov[seq[k] * n + seq[k + 1]]).sum();
     let mut rem = Vec::with_capacity(n);

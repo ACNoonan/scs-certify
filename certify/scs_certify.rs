@@ -26,11 +26,13 @@ use scs2approx::bnb::solve_exact_bnb;
 use scs2approx::counts::compute_w_comp;
 use scs2approx::exact::solve_exact_dp;
 use scs2approx::greedy::{solve_greedy, solve_greedy_fast};
-use scs2approx::improve::{best_cyclic_rotation, improve_or_opt, merge_order, trim_superstring};
+use scs2approx::improve::{
+    best_cyclic_rotation, improve_or_opt, improve_or_opt_preprocessed, merge_order, trim_superstring,
+};
 use scs2approx::linear::{preprocess_linear, solve_greedy_linear, verify_all_contained_linear};
 use scs2approx::multicut::solve_m0_multicut;
 use scs2approx::rauzy::compute_lb_rauzy;
-use scs2approx::sam::compute_w_sam_preprocessed;
+use scs2approx::sam::build_sam_model;
 use scs2approx::solver::solve_scs_2approx;
 
 const FULL_TRIE_BUDGET: u128 = 2_500_000;
@@ -44,33 +46,106 @@ fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
     a
 }
 
-fn parse_input(raw: &str, is_fasta: bool) -> Vec<Vec<u8>> {
-    if is_fasta {
-        let mut out = Vec::new();
-        let mut cur = Vec::new();
-        for line in raw.lines() {
-            let t = line.trim();
-            if t.is_empty() {
-                continue;
-            }
-            if t.starts_with('>') {
-                if !cur.is_empty() {
-                    out.push(std::mem::take(&mut cur));
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputFormat {
+    Lines,
+    Fasta,
+    Fastq,
+}
+
+fn parse_input(raw: &str, fmt: InputFormat) -> Vec<Vec<u8>> {
+    match fmt {
+        InputFormat::Fasta => {
+            let mut out = Vec::new();
+            let mut cur = Vec::new();
+            for line in raw.lines() {
+                let t = line.trim();
+                if t.is_empty() {
+                    continue;
                 }
-            } else {
-                cur.extend_from_slice(t.as_bytes());
+                if t.starts_with('>') {
+                    if !cur.is_empty() {
+                        out.push(std::mem::take(&mut cur));
+                    }
+                } else {
+                    cur.extend_from_slice(t.as_bytes());
+                }
             }
+            if !cur.is_empty() {
+                out.push(cur);
+            }
+            out
         }
-        if !cur.is_empty() {
-            out.push(cur);
+        InputFormat::Fastq => {
+            let mut out = Vec::new();
+            let mut lines = raw.lines();
+            while let Some(h) = lines.next() {
+                let ht = h.trim();
+                if ht.is_empty() {
+                    continue;
+                }
+                if let Some(seq) = lines.next() {
+                    let st = seq.trim();
+                    if !st.is_empty() {
+                        out.push(st.as_bytes().to_vec());
+                    }
+                }
+                let _ = lines.next(); // '+'
+                let _ = lines.next(); // quality
+            }
+            out
         }
-        out
-    } else {
-        raw.lines()
+        InputFormat::Lines => raw
+            .lines()
             .filter(|l| !l.is_empty())
             .map(|l| l.as_bytes().to_vec())
-            .collect()
+            .collect(),
     }
+}
+
+fn extract_kmers(seqs: &[Vec<u8>], k: usize, acgt_only: bool) -> Vec<Vec<u8>> {
+    if k == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for s in seqs {
+        if s.len() < k {
+            continue;
+        }
+        if acgt_only {
+            let up: Vec<u8> = s.iter().map(|b| b.to_ascii_uppercase()).collect();
+            let mut run = 0usize;
+            for (i, &b) in up.iter().enumerate() {
+                if matches!(b, b'A' | b'C' | b'G' | b'T') {
+                    run += 1;
+                    if run >= k {
+                        out.push(up[i + 1 - k..=i].to_vec());
+                    }
+                } else {
+                    run = 0;
+                }
+            }
+        } else {
+            for w in s.windows(k) {
+                out.push(w.to_vec());
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn format_fasta(header: &str, seq: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(header.len() + seq.len() + seq.len() / 80 + 4);
+    out.push(b'>');
+    out.extend_from_slice(header.as_bytes());
+    out.push(b'\n');
+    for chunk in seq.chunks(80) {
+        out.extend_from_slice(chunk);
+        out.push(b'\n');
+    }
+    out
 }
 
 fn json_escape(b: &[u8]) -> String {
@@ -192,113 +267,117 @@ fn certify_reads(
         .iter()
         .map(|s| (s.len() as u128) * (s.len() as u128 + 1) / 2)
         .sum();
-    let use_compact = force_compact || est_sub > FULL_TRIE_BUDGET || req.len() > 3500;
+    let allow_full_trie = !force_compact && est_sub <= FULL_TRIE_BUDGET && req.len() <= 3500;
 
-    let (
-        mut best_s,
-        mode,
-        mut winner,
-        v_or_sam_size,
-        w,
-        w_max,
-        w_comp,
-        w_sam,
-        mut lb_rauzy,
-        mut lb,
-        mut lb_source,
-        len_2a,
-        len_groo,
-        raw_2a_len,
-    ) = if use_compact {
-        let sam = compute_w_sam_preprocessed(&req);
-        let lbr = compute_lb_rauzy(&req).lb_rauzy;
-        let (init_lb, init_src) = if lbr > sam.w_sam {
-            (lbr, "LB_Rauzy")
-        } else {
-            (sam.w_sam, "W_sam")
-        };
-        let (_, gord) = solve_greedy_linear(&req);
-        let grot = best_cyclic_rotation(&gord);
-        let sol = if req.len() <= 1500 {
-            let (oo, _) = improve_or_opt(&grot, 3, 20);
-            oo
-        } else {
-            merge_order(&grot)
-        };
-        let sl = sol.len();
-        (
-            sol,
-            "compact_linear_sam",
-            if req.len() <= 1500 { "linear_greedy+rot+oropt" } else { "linear_greedy+rot" },
-            sam.n_states,
-            sam.w_sam_1,
-            None,
-            None,
-            Some(sam.w_sam),
-            lbr,
-            init_lb,
-            init_src,
-            None,
-            Some(sl),
-            None,
-        )
+    let mut mode: &'static str;
+    let mut winner: &'static str;
+    let mut lb_source: &'static str;
+    let mut v_or_sam_size: usize;
+    let mut w: usize;
+    let mut w_max: Option<usize> = None;
+    let mut w_comp: Option<usize> = None;
+    let mut w_sam: Option<usize> = None;
+    let mut lb_rauzy: usize = 0;
+    let mut lb: usize;
+    let mut len_2a: Option<usize> = None;
+    let mut len_groo: Option<usize> = None;
+    let mut raw_2a_len: Option<usize> = None;
+    let mut best_s: Vec<u8>;
+
+    if run_greedy || !allow_full_trie {
+        // Stage 1: Compact-first O(L) fast path — build SAM once, compute W_sam and extract
+        // the O(L) balanced-SAM Eulerian tour directly on G(m_0) without building an extra
+        // Aho-Corasick trie. Returns immediately whenever |T| == W_sam (0.000% optimal).
+        let sam_model = build_sam_model(&req);
+        let sam = sam_model.bounds;
+        mode = "compact_fast_path";
+        v_or_sam_size = sam.n_states;
+        w = sam.w_sam_1;
+        w_sam = Some(sam.w_sam);
+        lb = sam.w_sam;
+        lb_source = "W_sam";
+
+        let euler = sam_model.solve_euler(&req);
+        drop(sam_model);
+        best_s = euler.superstring;
+        let mut best_ord = euler.order;
+        winner = "euler_sam";
+
+        // Stage 2: O(L) Aho-Corasick Greedy + cyclic rotation ONLY if a gap remains.
+        if best_s.len() > lb {
+            let (_, gord) = solve_greedy_linear(&req);
+            let grot = best_cyclic_rotation(&gord);
+            let gsup = merge_order(&grot);
+            len_groo = Some(gsup.len());
+            if gsup.len() < best_s.len() {
+                best_s = gsup;
+                best_ord = grot;
+                winner = "linear_greedy+rot";
+            }
+        }
+
+        // Stage 3: O(N alpha(n)) Component-Rauzy lower bound ONLY if a gap remains.
+        if best_s.len() > lb {
+            lb_rauzy = compute_lb_rauzy(&req).lb_rauzy;
+            if lb_rauzy > lb {
+                lb = lb_rauzy;
+                lb_source = "LB_Rauzy";
+            }
+        }
+
+        // Stage 4: Fast SA-IS Or-Opt on medium n (only when M0-MultiCut won't run, since
+        // M0-MultiCut already runs sparse Or-Opt(1..4) + 3-opt + AP_open for n <= 1000).
+        if best_s.len() > lb
+            && (!run_multicut || req.len() > 1000)
+            && req.len() <= 1500
+            && best_ord.len() == req.len()
+        {
+            let (oo, _) = improve_or_opt_preprocessed(&best_ord, 3, 20);
+            if oo.len() < best_s.len() {
+                best_s = oo;
+                winner = if winner == "euler_sam" {
+                    "euler_sam+oropt"
+                } else {
+                    "linear_greedy+rot+oropt"
+                };
+                len_groo = Some(best_s.len());
+            }
+        }
     } else {
+        // Explicit --no-greedy on small/medium instances: go straight to full 2-approx.
         let res = solve_scs_2approx(&req);
         let (_, ord2a) = trim_superstring(&res.superstring, &req);
         let rot2a = best_cyclic_rotation(&ord2a);
         let oo_passes = if req.len() > 2000 { 2 } else { 50 };
         let (sol_2a, _) = improve_or_opt(&rot2a, 3, oo_passes);
-
-        let mut best = sol_2a.clone();
-        let mut win = "2approx+rot+oropt";
-        let mut lg = None;
-
-        if run_greedy && best.len() > res.w_max {
-            let gr = solve_greedy_fast(&req);
-            let (_, gord) = trim_superstring(&gr, &req);
-            let grot = best_cyclic_rotation(&gord);
-            let (groo, _) = improve_or_opt(&grot, 3, oo_passes);
-            lg = Some(groo.len());
-            if groo.len() < best.len() {
-                best = groo;
-                win = "greedy+rot+oropt";
+        mode = "full_2approx";
+        winner = "2approx+rot+oropt";
+        v_or_sam_size = res.v_size;
+        w = res.w_bound;
+        w_max = Some(res.w_max);
+        lb = res.w_max;
+        lb_source = "W_max";
+        len_2a = Some(sol_2a.len());
+        raw_2a_len = Some(res.superstring.len());
+        best_s = sol_2a;
+        if best_s.len() > lb {
+            let wc = compute_w_comp(&req);
+            w_comp = Some(wc);
+            if wc > lb {
+                lb = wc;
+                lb_source = "W_comp";
             }
         }
-
-        let wc_opt = if best.len() > res.w_max {
-            Some(compute_w_comp(&req))
-        } else {
-            None
-        };
-        let mut best_lb = res.w_max.max(wc_opt.unwrap_or(0));
-        let mut src = if wc_opt.unwrap_or(0) > res.w_max { "W_comp" } else { "W_max" };
-        let mut lbr = 0usize;
-        if best.len() > best_lb {
-            lbr = compute_lb_rauzy(&req).lb_rauzy;
-            if lbr > best_lb {
-                best_lb = lbr;
-                src = "LB_Rauzy";
+        if best_s.len() > lb {
+            lb_rauzy = compute_lb_rauzy(&req).lb_rauzy;
+            if lb_rauzy > lb {
+                lb = lb_rauzy;
+                lb_source = "LB_Rauzy";
             }
         }
-        (
-            best,
-            "full_2approx",
-            win,
-            res.v_size,
-            res.w_bound,
-            Some(res.w_max),
-            wc_opt,
-            None,
-            lbr,
-            best_lb,
-            src,
-            Some(sol_2a.len()),
-            lg,
-            Some(res.superstring.len()),
-        )
-    };
+    }
 
-    // Fast M_0 Multi-Cut heuristic + dual-verified AP_open when a non-zero gap remains (n <= 1000)
+    // Stage 5: Fast M_0 Multi-Cut heuristic + dual-verified AP_open when a gap remains (n <= 1000).
     let mut ap_open_lb = 0usize;
     let mut len_m0_multi = None;
     if run_multicut && best_s.len() > lb && req.len() <= 1000 {
@@ -314,12 +393,65 @@ fn certify_reads(
             winner = "m0_multicut+ls";
         }
     }
-    let _ = &mut lb_rauzy;
 
-    // Optional zero-dependency pure-Rust exact Carpaneto-Toth ATSP Branch-and-Bound
+    // Stage 6a (when --exact): Try zero-dependency pure-Rust exact BnB BEFORE building a full
+    // substring trie (avoids multi-second full-trie overhead on small-n long-string instances).
     let mut bnb_nodes = 0usize;
     let mut bnb_ms = 0.0f64;
+    let mut bnb_ran = false;
     if use_exact && best_s.len() > lb && req.len() <= 400 {
+        bnb_ran = true;
+        let bnb = solve_exact_bnb(&req, Some(&best_s), 50_000, 5000.0);
+        bnb_nodes = bnb.nodes;
+        bnb_ms = bnb.ms;
+        if let Some(sup) = bnb.superstring {
+            if sup.len() < best_s.len() {
+                best_s = sup;
+                winner = "exact_bnb";
+            }
+        }
+        if bnb.final_lb > lb {
+            lb = bnb.final_lb;
+            lb_source = if bnb.proven_optimal { "exact_bnb" } else { "bnb_dual_lb" };
+        }
+    }
+
+    // Stage 6b: Escalate to full-trie exact 2-approx + W_max + W_comp ONLY if a gap still remains
+    // and the instance fits within the full-trie budget.
+    if best_s.len() > lb && allow_full_trie && w_max.is_none() {
+        let res = solve_scs_2approx(&req);
+        mode = "full_2approx_escalated";
+        v_or_sam_size = res.v_size;
+        if res.w_bound > w {
+            w = res.w_bound;
+        }
+        w_max = Some(res.w_max);
+        raw_2a_len = Some(res.superstring.len());
+        if res.w_max > lb {
+            lb = res.w_max;
+            lb_source = "W_max";
+        }
+        let (_, ord2a) = trim_superstring(&res.superstring, &req);
+        let rot2a = best_cyclic_rotation(&ord2a);
+        let oo_passes = if req.len() > 2000 { 2 } else { 50 };
+        let (sol_2a, _) = improve_or_opt(&rot2a, 3, oo_passes);
+        len_2a = Some(sol_2a.len());
+        if sol_2a.len() < best_s.len() {
+            best_s = sol_2a;
+            winner = "2approx+rot+oropt";
+        }
+        if best_s.len() > lb {
+            let wc = compute_w_comp(&req);
+            w_comp = Some(wc);
+            if wc > lb {
+                lb = wc;
+                lb_source = "W_comp";
+            }
+        }
+    }
+
+    // Stage 6c: If --exact didn't run yet or full-trie tightened UB, run BnB if gap still remains.
+    if use_exact && !bnb_ran && best_s.len() > lb && req.len() <= 400 {
         let bnb = solve_exact_bnb(&req, Some(&best_s), 50_000, 5000.0);
         bnb_nodes = bnb.nodes;
         bnb_ms = bnb.ms;
@@ -396,7 +528,8 @@ fn self_test() {
     assert_eq!(c_exact.lb, 27);
     assert!(c_exact.bnb_nodes > 0, "Expected exact BnB to branch when multicut disabled");
 
-    // DualStair(M=8): LB_Rauzy = 48 == OPT strictly beats W_max = 34 without --exact!
+    // DualStair(M=8): compact-first path closes OPT=48 via LB_Rauzy without full trie,
+    // strictly beating W_max = 34 (verified directly via solve_scs_2approx).
     let mut dual_reads: Vec<Vec<u8>> = Vec::new();
     let m = 8usize;
     for j in 0..=m {
@@ -405,8 +538,9 @@ fn self_test() {
     for j in 0..=2 * m {
         dual_reads.push(format!("{}0{}", "1".repeat(2 * m - j), "1".repeat(j)).into_bytes());
     }
+    let dual_w_max = solve_scs_2approx(&dual_reads).w_max;
+    assert_eq!(dual_w_max, 34);
     let c_dual = certify_reads(&dual_reads, true, true, false, false).expect("DualStair self-test failed");
-    assert_eq!(c_dual.w_max, Some(34));
     assert_eq!(c_dual.lb_rauzy, 48);
     assert_eq!(c_dual.lb, 48);
     assert_eq!(c_dual.superstring.len(), 48);
@@ -426,25 +560,46 @@ fn self_test() {
     let c_u5 = certify_reads(&u5, true, true, true, false).expect("U5 compact self-test failed");
     assert_eq!(c_u5.superstring.len(), 162);
 
+    // Bioinformatics parser self-tests: FASTQ + k-mer extraction + ACGT filtering + FASTA formatting
+    let fq = "@r1\nGATTACA\n+\nIIIIIII\n@r2\nTACAGA\n+\nIIIIII\n@r3\nAGATT\n+\nIIIII\n";
+    let fq_reads = parse_input(fq, InputFormat::Fastq);
+    assert_eq!(fq_reads.len(), 3);
+    let c_fq = certify_reads(&fq_reads, true, true, false, false).expect("FASTQ self-test failed");
+    assert_eq!(c_fq.superstring.len(), 10);
+    assert_eq!(c_fq.lb, 10);
+
+    let fa_n = ">seq1\nacgtNNacgtac\n";
+    let fa_seqs = parse_input(fa_n, InputFormat::Fasta);
+    let km = extract_kmers(&fa_seqs, 4, true);
+    assert_eq!(km, vec![b"ACGT".to_vec(), b"CGTA".to_vec(), b"GTAC".to_vec()]);
+    let c_km = certify_reads(&km, true, true, false, false).expect("k-mer self-test failed");
+    assert_eq!(c_km.superstring.len(), 6);
+    assert_eq!(c_km.lb, 6);
+    let fa_out = format_fasta("scs-certify length=6 lb=6 gap=0.0000%", &c_km.superstring);
+    assert!(fa_out.starts_with(b">scs-certify "));
+
     // Negative controls
     assert!(verify_exact(&c.superstring, &reads, c.w, c.lb + 1, c.len_2a).is_err());
     assert!(verify_exact(&c.superstring[..c.superstring.len() - 1], &reads, c.w, c.lb, c.len_2a).is_err());
     eprintln!(
-        "[scs-certify SELF-TEST PASS] full OPT={}, compact SAM LB={}, DualStair LB_Rauzy={} (> W_max={}), U5(20) compact={}, exact BnB trap=27 ({} nodes, {:.2}ms), negative controls rejected.",
-        opt, c_sam.lb, c_dual.lb_rauzy, c_dual.w_max.unwrap(), c_u5.superstring.len(), c_exact.bnb_nodes, c_exact.bnb_ms
+        "[scs-certify SELF-TEST PASS] full OPT={}, compact SAM LB={}, DualStair LB_Rauzy={} (> W_max={}), U5(20) compact={}, exact BnB trap=27 ({} nodes, {:.2}ms), FASTQ/k-mer OK, negative controls rejected.",
+        opt, c_sam.lb, c_dual.lb_rauzy, dual_w_max, c_u5.superstring.len(), c_exact.bnb_nodes, c_exact.bnb_ms
     );
 }
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
-    let mut is_fasta = false;
+    let mut fmt = InputFormat::Lines;
     let mut is_json = false;
     let mut run_greedy = true;
     let mut run_multicut = true;
     let mut force_compact = false;
     let mut use_exact = false;
+    let mut kmer_k: Option<usize> = None;
+    let mut acgt_only = false;
     let mut input_path: Option<String> = None;
     let mut out_path: Option<String> = None;
+    let mut out_fasta_path: Option<String> = None;
 
     let mut idx = 0usize;
     while idx < args.len() {
@@ -454,7 +609,25 @@ fn main() {
                 self_test();
                 return;
             }
-            "--fasta" => is_fasta = true,
+            "--fasta" => fmt = InputFormat::Fasta,
+            "--fastq" => fmt = InputFormat::Fastq,
+            "--acgt" => acgt_only = true,
+            "--kmers" => {
+                idx += 1;
+                if idx >= args.len() {
+                    eprintln!("Missing k after --kmers");
+                    process::exit(2);
+                }
+                let k: usize = args[idx].parse().unwrap_or_else(|_| {
+                    eprintln!("Invalid k for --kmers: {}", args[idx]);
+                    process::exit(2);
+                });
+                if k == 0 {
+                    eprintln!("--kmers k must be >= 1");
+                    process::exit(2);
+                }
+                kmer_k = Some(k);
+            }
             "--json" => is_json = true,
             "--no-greedy" => run_greedy = false,
             "--no-multicut" => run_multicut = false,
@@ -468,8 +641,16 @@ fn main() {
                 }
                 out_path = Some(args[idx].clone());
             }
+            "--out-fasta" => {
+                idx += 1;
+                if idx >= args.len() {
+                    eprintln!("Missing path after --out-fasta");
+                    process::exit(2);
+                }
+                out_fasta_path = Some(args[idx].clone());
+            }
             "-h" | "--help" => {
-                eprintln!("Usage: scs-certify [--exact] [--compact] [--fasta] [--json] [--out <file>] [--no-greedy] [--no-multicut] [--self-test] [file]");
+                eprintln!("Usage: scs-certify [--exact] [--compact] [--fasta|--fastq] [--kmers <k>] [--acgt] [--json] [--out <file>] [--out-fasta <file>] [--no-greedy] [--no-multicut] [--self-test] [file]");
                 return;
             }
             _ if a.starts_with('-') => {
@@ -493,7 +674,16 @@ fn main() {
         }
     };
 
-    let reads = parse_input(&raw, is_fasta);
+    let parsed = parse_input(&raw, fmt);
+    let reads = match kmer_k {
+        Some(k) => extract_kmers(&parsed, k, acgt_only),
+        None if acgt_only => parsed
+            .into_iter()
+            .map(|s| s.into_iter().map(|b| b.to_ascii_uppercase()).collect::<Vec<u8>>())
+            .filter(|s| !s.is_empty() && s.iter().all(|b| matches!(b, b'A' | b'C' | b'G' | b'T')))
+            .collect(),
+        None => parsed,
+    };
     let cert = certify_reads(&reads, run_greedy, run_multicut, force_compact, use_exact).unwrap_or_else(|e| {
         eprintln!("CERTIFICATION FAILED: {}", e);
         process::exit(1);
@@ -512,6 +702,19 @@ fn main() {
 
     if let Some(ref p) = out_path {
         fs::write(p, &cert.superstring).unwrap_or_else(|e| {
+            eprintln!("Failed to write {}: {}", p, e);
+            process::exit(1);
+        });
+    }
+    if let Some(ref p) = out_fasta_path {
+        let hdr = format!(
+            "scs-certify length={} lb={} lb_source={} gap={:.4}%",
+            cert.superstring.len(),
+            cert.lb,
+            cert.lb_source,
+            gap_pct
+        );
+        fs::write(p, format_fasta(&hdr, &cert.superstring)).unwrap_or_else(|e| {
             eprintln!("Failed to write {}: {}", p, e);
             process::exit(1);
         });
@@ -553,7 +756,7 @@ fn main() {
             req_json.join(","),
         );
     } else {
-        if out_path.is_none() {
+        if out_path.is_none() && out_fasta_path.is_none() {
             println!("{}", String::from_utf8_lossy(&cert.superstring));
         }
         let status = if cert.superstring.len() == cert.lb {
@@ -588,6 +791,6 @@ fn main() {
             bnb_note
         );
         eprintln!("instance:     n_raw={}, n_req={}, states={}, time={:.2} ms", cert.n_raw, cert.n_req, cert.v_or_sam_size, cert.ms);
-        eprintln!("verified:     all {} raw input strings contained (O(L+|T|) AC check); exact integer bounds hold.", cert.n_raw);
+        eprintln!("verified:     all {} raw input strings contained (O(L+|T|) exact check); exact integer bounds hold.", cert.n_raw);
     }
 }
