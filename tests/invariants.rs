@@ -255,3 +255,106 @@ fn exact_bnb_matches_held_karp_and_rejects_corrupted_dual() {
     u[0] += 1;
     assert!(verify_ap_dual(&cost, &u, &v, val).is_err());
 }
+
+
+#[test]
+fn lb_rauzy_and_apsp_invariants() {
+    use scs2approx::rauzy::{all_pairs_overlaps, compute_lb_rauzy};
+    use scs2approx::vocab::Vocab;
+    let mut rng = Rng::new(2026);
+    let mut checked = 0usize;
+    while checked < 250 {
+        let alpha: &[u8] = [&b"01"[..], &b"abc"[..], &b"ACGT"[..]][checked % 3];
+        let s = random_instance(&mut rng, alpha, 3, 10, 3, 9);
+        if s.len() < 2 {
+            continue;
+        }
+        checked += 1;
+        let req = preprocess(&s);
+        let vocab = Vocab::build(&req);
+        let opt = solve_exact_dp(&req);
+        let r = compute_lb_rauzy(&req);
+        assert_eq!(r.total_substrings as usize, vocab.size() - 1, "substring count mismatch");
+        assert!(r.lb_rauzy <= opt, "LB_Rauzy {} > OPT {} on {:?}", r.lb_rauzy, opt, req);
+        let (ov, _) = all_pairs_overlaps(&req);
+        let n = req.len();
+        for i in 0..n {
+            for j in 0..n {
+                if i != j {
+                    assert_eq!(ov[i * n + j] as usize, overlap(&req[i], &req[j]));
+                }
+            }
+        }
+    }
+    // DualStair(M=5, 8): LB_Rauzy == exact OPT == 6M, strictly exceeding W_max = 4M + 2
+    for &m in &[5usize, 8usize] {
+        let mut s = Vec::new();
+        for j in 0..=m {
+            s.push(format!("{}1{}", "0".repeat(m - j), "0".repeat(j)).into_bytes());
+        }
+        for j in 0..=2 * m {
+            s.push(format!("{}0{}", "1".repeat(2 * m - j), "1".repeat(j)).into_bytes());
+        }
+        let req = preprocess(&s);
+        let r = compute_lb_rauzy(&req);
+        let res = solve_scs_2approx(&req);
+        assert_eq!(res.w_max, 4 * m + 2);
+        assert_eq!(r.lb_rauzy, 6 * m);
+    }
+}
+
+#[test]
+fn m0_multicut_invariants_and_u5_recovery() {
+    use scs2approx::multicut::solve_m0_multicut;
+    let mut rng = Rng::new(2027);
+    let mut checked = 0usize;
+    while checked < 200 {
+        let alpha: &[u8] = [&b"01"[..], &b"abc"[..], &b"ACGT"[..]][checked % 3];
+        let s = random_instance(&mut rng, alpha, 3, 10, 3, 9);
+        if s.len() < 2 {
+            continue;
+        }
+        checked += 1;
+        let req = preprocess(&s);
+        let opt = solve_exact_dp(&req);
+        let mc = solve_m0_multicut(&req, 25);
+        assert!(mc.ap_open_lb <= opt, "AP_open {} > OPT {}", mc.ap_open_lb, opt);
+        assert!(opt <= mc.final_len && mc.final_len <= mc.raw_multicut_len);
+        for x in &req {
+            assert!(contains_subslice(&mc.superstring, x));
+        }
+    }
+    // U5(r=5, 20) & U5_eq(r=5): M0-MultiCut recovers exact OPT (57, 162, 61)
+    for &(rv, exp_opt) in &[(5usize, 57usize), (20, 162)] {
+        let w = "0000001".repeat(rv);
+        let u5: Vec<Vec<u8>> = [
+            format!("001{}0000", w),
+            format!("01{}000000", w),
+            format!("01{}0001", w),
+            format!("1{}00011", w),
+            format!("101{}000", w),
+        ]
+        .iter()
+        .map(|s| s.as_bytes().to_vec())
+        .collect();
+        let req = preprocess(&u5);
+        let mc = solve_m0_multicut(&req, 0);
+        assert_eq!(mc.raw_multicut_len, exp_opt);
+        for x in &u5 {
+            assert!(contains_subslice(&mc.superstring, x));
+        }
+    }
+    let w5 = "0000001".repeat(5);
+    let u5_eq: Vec<Vec<u8>> = [
+        format!("0001{}0000", w5),
+        format!("01{}000000", w5),
+        format!("01{}000110", w5),
+        format!("1{}0001101", w5),
+        format!("10101{}000", w5),
+    ]
+    .iter()
+    .map(|s| s.as_bytes().to_vec())
+    .collect();
+    let mc_eq = solve_m0_multicut(&preprocess(&u5_eq), 0);
+    assert_eq!(mc_eq.raw_multicut_len, 61);
+}

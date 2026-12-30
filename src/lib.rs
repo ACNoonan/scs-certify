@@ -29,6 +29,8 @@ pub mod greedy;
 pub mod improve;
 pub mod instances;
 pub mod linear;
+pub mod multicut;
+pub mod rauzy;
 pub mod rng;
 pub mod sam;
 pub mod solver;
