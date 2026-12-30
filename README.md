@@ -271,7 +271,11 @@ Interleaved runs on one Apple Silicon laptop against
 commit `9ca0b352`, single-threaded `RAYON_NUM_THREADS=1` and default multi-threaded) and
 [MicaelZaretsky/scs2core](https://github.com/MicaelZaretsky/scs2core) (`a92853b8`, C11
 Stage-2 + Python), with independent containment verification of every output and peak RSS
-from `/usr/bin/time -l`. Real genomes come from NCBI RefSeq (`NC_001422.1` phiX174,
+from `/usr/bin/time -l`. For `scs2 solve`, reported lengths are its final `-o` output file
+lengths (`len_om`, after `scs2`'s own built-in `order-merge` post-pass, matching
+`practical-scs-2opt`'s README tables) rather than its longer pre-`order-merge` raw Euler-tour
+`len` field (e.g., `5,386` vs `5,416` raw on `phiX174_k31_full`, and `90,237` vs `92,032` raw
+on `HiFi_VNTR_n500_r1000`). Real genomes come from NCBI RefSeq (`NC_001422.1` phiX174,
 `NM_002111.8` *H. sapiens HTT*, `NC_045512.2` SARS-CoV-2, `NC_001133.9` *S. cerevisiae* chrI).
 
 | Dataset | `n` | `L` | `scs-certify` len (gap) | `scs2 solve` len (gap) | `scs-certify` 1t | `scs2` 1t / mt |
@@ -315,12 +319,17 @@ Summary across all 16 datasets:
 
 ## Limits
 
-- **Worst-case 2x guarantee applies only when the 2-approximation runs.** The full-trie
-  2-approximation (`src/solver.rs`) stores every distinct substring (up to `O(sum |s_i|^2)`
-  memory). In `--compact` mode, or when `sum |s_i|(|s_i| + 1) / 2 > 2.5M` or `n_req > 3,500`,
-  `scs-certify` skips the full-trie 2-approximation and relies on the per-instance
-  certificate (`max(W_sam, LB_Rauzy)`, plus `AP_open` when a gap remains and `n_req <= 1,000`
-  and `--no-multicut` is not set).
+- **Worst-case 2x guarantee applies only when the full-trie 2-approximation runs; `euler_sam`
+  has no standalone `<= 2W` guarantee above `n_req = 3,500`.** The full-trie 2-approximation
+  (`src/solver.rs`) stores every distinct substring (up to `O(sum |s_i|^2)` memory). In
+  `--compact` mode, or when `sum |s_i|(|s_i| + 1) / 2 > 2.5M` or `n_req > 3,500`,
+  `scs-certify` skips the full-trie 2-approximation and its period rule, relying instead on
+  the `O(L)` balanced-SAM Eulerian solver (`euler_sam` on `G(m_0)`), `O(L)` Greedy, and the
+  per-instance certificate (`max(W_sam, LB_Rauzy)`, plus `AP_open` when a gap remains and
+  `n_req <= 1,000` and `--no-multicut` is not set). Because `euler_sam` omits the period rule,
+  it has no standalone worst-case `<= 2W` theorem above that cutoff, and loses to `scs2`'s
+  compact period-rule 2-approximation on large short-period tandem microsatellites (e.g.,
+  `repeats_G200000_n20000_l100`: `185,367` / `1.266%` gap vs `scs2`'s `183,692` / `0.000%` gap).
 - **Local search and `M_0` Multi-Cut have no standalone worst-case guarantee.** The fuzzer
   finds 5-string instances where trim + Or-Opt stops 43% above optimal.
 - **Lower-bound certificates can be loose.** `W_sam` can be strictly weaker than `W_max`
