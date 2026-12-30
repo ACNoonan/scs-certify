@@ -15,7 +15,7 @@ jobs:
         include:
           - os: macos-latest
             target: aarch64-apple-darwin
-          - os: macos-13
+          - os: macos-latest
             target: x86_64-apple-darwin
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
@@ -32,7 +32,11 @@ jobs:
           mkdir -p dist
           cp target/${{ matrix.target }}/release/scs-certify dist/
           tar -czf scs-certify-${{ github.ref_name }}-${{ matrix.target }}.tar.gz -C dist scs-certify
-          shasum -a 256 scs-certify-${{ github.ref_name }}-${{ matrix.target }}.tar.gz > scs-certify-${{ github.ref_name }}-${{ matrix.target }}.tar.gz.sha256
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum scs-certify-${{ github.ref_name }}-${{ matrix.target }}.tar.gz > scs-certify-${{ github.ref_name }}-${{ matrix.target }}.tar.gz.sha256
+          else
+            shasum -a 256 scs-certify-${{ github.ref_name }}-${{ matrix.target }}.tar.gz > scs-certify-${{ github.ref_name }}-${{ matrix.target }}.tar.gz.sha256
+          fi
       - name: Upload release asset
         uses: softprops/action-gh-release@v2
         with:
