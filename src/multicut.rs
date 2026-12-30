@@ -528,27 +528,79 @@ pub fn solve_ap_open(req: &[Vec<u8>], ov: &[u32]) -> usize {
     let mut v = vec![0i64; m + 1];
     let mut p = vec![0usize; m + 1];
     let mut way = vec![0usize; m + 1];
+    let mut minv = vec![0i64; m + 1];
+    let mut used = vec![false; m + 1];
+
+    // Row-reduction dual warm-start: u[i] = min_{j != i} cost(i-1, j-1), preserving u[i] + v[j] <= cost.
+    // Cuts Hungarian augmenting steps sharply on sparse overlap matrices while remaining exact.
+    for i in 2..=m {
+        let row = &ov[(i - 2) * n..(i - 1) * n];
+        let mut max_o = 0u32;
+        for (c, &o) in row.iter().enumerate() {
+            if c != i - 2 && o > max_o {
+                max_o = o;
+            }
+        }
+        u[i] = (req[i - 2].len() as i64) - (max_o as i64);
+    }
 
     for i in 1..=m {
         p[0] = i;
         let mut j0 = 0usize;
-        let mut minv = vec![i64::MAX / 4; m + 1];
-        let mut used = vec![false; m + 1];
+        minv.fill(i64::MAX / 4);
+        used.fill(false);
         loop {
             used[j0] = true;
             let i0 = p[j0];
+            let ui0 = u[i0];
             let mut delta = i64::MAX / 4;
             let mut j1 = 0usize;
-            for j in 1..=m {
-                if !used[j] {
-                    let cur = cost(i0 - 1, j - 1) - u[i0] - v[j];
-                    if cur < minv[j] {
-                        minv[j] = cur;
-                        way[j] = j0;
+            if i0 == 1 {
+                // Depot row: cost(0, j-1) = 0 for all j >= 2, BIG for j == 1.
+                for j in 2..=m {
+                    if !used[j] {
+                        let cur = -ui0 - v[j];
+                        if cur < minv[j] {
+                            minv[j] = cur;
+                            way[j] = j0;
+                        }
+                        if minv[j] < delta {
+                            delta = minv[j];
+                            j1 = j;
+                        }
                     }
-                    if minv[j] < delta {
-                        delta = minv[j];
-                        j1 = j;
+                }
+            } else {
+                let r_idx = i0 - 2;
+                let base_i = (req[r_idx].len() as i64) - ui0;
+                // Column j == 1 (to depot): cost = len[r_idx]
+                if !used[1] {
+                    let cur = base_i - v[1];
+                    if cur < minv[1] {
+                        minv[1] = cur;
+                        way[1] = j0;
+                    }
+                    if minv[1] < delta {
+                        delta = minv[1];
+                        j1 = 1;
+                    }
+                }
+                let row = &ov[r_idx * n..(r_idx + 1) * n];
+                for j in 2..=m {
+                    if !used[j] {
+                        let cur = if j == i0 {
+                            BIG - ui0 - v[j]
+                        } else {
+                            base_i - (row[j - 2] as i64) - v[j]
+                        };
+                        if cur < minv[j] {
+                            minv[j] = cur;
+                            way[j] = j0;
+                        }
+                        if minv[j] < delta {
+                            delta = minv[j];
+                            j1 = j;
+                        }
                     }
                 }
             }

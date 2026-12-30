@@ -589,9 +589,20 @@ fn self_test() {
     );
 }
 
+fn detect_format_from_path(path: &str) -> InputFormat {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".fa") || lower.ends_with(".fna") || lower.ends_with(".fasta") {
+        InputFormat::Fasta
+    } else if lower.ends_with(".fq") || lower.ends_with(".fastq") {
+        InputFormat::Fastq
+    } else {
+        InputFormat::Lines
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
-    let mut fmt = InputFormat::Lines;
+    let mut fmt_override: Option<InputFormat> = None;
     let mut is_json = false;
     let mut run_greedy = true;
     let mut run_multicut = true;
@@ -611,8 +622,8 @@ fn main() {
                 self_test();
                 return;
             }
-            "--fasta" => fmt = InputFormat::Fasta,
-            "--fastq" => fmt = InputFormat::Fastq,
+            "--fasta" => fmt_override = Some(InputFormat::Fasta),
+            "--fastq" => fmt_override = Some(InputFormat::Fastq),
             "--acgt" => acgt_only = true,
             "--kmers" => {
                 idx += 1;
@@ -676,6 +687,10 @@ fn main() {
         }
     };
 
+    let fmt = fmt_override.unwrap_or_else(|| match input_path {
+        Some(ref p) => detect_format_from_path(p),
+        None => InputFormat::Lines,
+    });
     let parsed = parse_input(&raw, fmt);
     let reads = match kmer_k {
         Some(k) => extract_kmers(&parsed, k, acgt_only),

@@ -21,8 +21,16 @@ an exact branch-and-bound mode, and a linear-time containment verifier:
 
 No dependencies. Stable Rust.
 
+```bash
+cargo install scs-certify                          # install CLI from crates.io
+scs-certify genome.fa --kmers 31 --acgt --out-fasta superstring.fa
+scs-certify --self-test
 ```
-cargo test                                         # 20 tests (invariants, witnesses, doc-test)
+
+From a local clone:
+
+```bash
+cargo test                                         # 21 tests (invariants, witnesses, doc-test)
 cargo run --release --bin scs-certify -- --self-test
 ./reproduce.sh                                     # rebuilds all *_RESULTS.txt files
 ```
@@ -68,6 +76,8 @@ cargo run --release --bin scs-certify -- --exact input.txt --json
 (`reads.fa`, `genome.fa`, and `input.txt` above are example paths to your own UTF-8 input files.)
 Without `--json`, `scs-certify` writes the superstring to stdout (or to `<file>` with
 `-o` / `--out <file>` or `--out-fasta <file>`) and the certificate summary to stderr.
+File inputs automatically detect `.fa`/`.fna`/`.fasta` as FASTA and `.fq`/`.fastq` as
+FASTQ unless overridden; stdin defaults to line-delimited strings.
 Flags: `--compact`, `--exact` (`n_req <= 400`, default budget `50,000` nodes / `5 s`),
 `--fasta`, `--fastq` (standard 4-line FASTQ; pipe gzipped files with `gunzip -c reads.fq.gz | scs-certify --fastq`),
 `--kmers <k>`, `--acgt`, `--json`, `-o` / `--out <file>`, `--out-fasta <file>`,
@@ -262,6 +272,8 @@ the `scs-certify` CLI additionally runs `Or-Opt` for `n_req <= 1,500` and `M_0` 
 | `vntr_n1000_L1000` | 997 | 997,000 | 90,506,194 | 1,049,464 | **99,440** | 99,409 | **99,440** | **1.0000x** | 365.6 ms |
 
 ### 7. Head-to-head comparison against other implementations
+
+![Head-to-head speedup and certified gap](figures/h2h_benchmark.svg)
 
 *Note: Unlike sections 1–6, this external comparison depends on pinned third-party
 repositories and NCBI RefSeq FASTAs and is not rebuilt by `./reproduce.sh`.*
