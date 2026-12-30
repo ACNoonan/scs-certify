@@ -128,6 +128,19 @@ pub fn solve_greedy_fast(strings: &[Vec<u8>]) -> Vec<u8> {
                 best_j = j;
             }
         }
+        // When best_ov == 0, no active pair has any overlap, so no remaining string can span a
+        // merge seam or gain new overlaps; concatenating remaining strings in lex order is exact.
+        if best_ov == 0 {
+            let mut rem: Vec<usize> = (0..cur.len()).filter(|&k| active[k]).collect();
+            rem.sort_by(|&a, &b| cur[a].cmp(&cur[b]));
+            let total: usize = rem.iter().map(|&k| cur[k].len()).sum();
+            let mut out = Vec::with_capacity(total);
+            for k in rem {
+                out.extend_from_slice(&cur[k]);
+            }
+            return out;
+        }
+        let split_pos = cur[best_i].len();
         let mut merged = cur[best_i].clone();
         merged.extend_from_slice(&cur[best_j][best_ov..]);
         active[best_i] = false;
@@ -140,14 +153,21 @@ pub fn solve_greedy_fast(strings: &[Vec<u8>]) -> Vec<u8> {
             if !active[k] {
                 continue;
             }
-            if contains_subslice(&cur[k], &merged) {
+            if cur[k].len() >= merged.len() && contains_subslice(&cur[k], &merged) {
                 absorbed = true;
                 break;
             }
         }
         if !absorbed {
+            // Any newly absorbed cur[k] must cross the join seam [split_pos - best_ov .. split_pos].
             for k in 0..cur.len() {
-                if active[k] && contains_subslice(&merged, &cur[k]) {
+                if !active[k] || cur[k].len() > merged.len() {
+                    continue;
+                }
+                let lk = cur[k].len();
+                let lo = split_pos.saturating_sub(lk);
+                let hi = (split_pos + lk).min(merged.len());
+                if contains_subslice(&merged[lo..hi], &cur[k]) {
                     active[k] = false;
                     alive -= 1;
                     removed.push(k);
