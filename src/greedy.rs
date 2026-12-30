@@ -59,6 +59,140 @@ pub fn solve_greedy(strings: &[Vec<u8>], mode: u8) -> Vec<u8> {
     cur.pop().unwrap()
 }
 
+/// Fast O(n^2)-selection Greedy with cached overlaps and per-row argmax.
+/// Matches `solve_greedy(strings, 0)` (lex tie-breaking) byte-for-byte.
+pub fn solve_greedy_fast(strings: &[Vec<u8>]) -> Vec<u8> {
+    let mut cur = preprocess(strings);
+    if cur.is_empty() {
+        return Vec::new();
+    }
+    if cur.len() == 1 {
+        return cur.pop().unwrap();
+    }
+    cur.sort();
+    let n0 = cur.len();
+    let mut active = vec![true; n0];
+    let mut alive = n0;
+    let mut ov: Vec<Vec<usize>> = vec![vec![0; n0]; n0];
+    let mut row_best_ov = vec![0usize; n0];
+    let mut row_best_j = vec![0usize; n0];
+
+    let recompute_row_best = |i: usize,
+                              cur: &[Vec<u8>],
+                              active: &[bool],
+                              ov: &[Vec<usize>]|
+     -> (usize, usize) {
+        let mut bo = 0usize;
+        let mut bj = usize::MAX;
+        for j in 0..cur.len() {
+            if !active[j] || i == j {
+                continue;
+            }
+            let o = ov[i][j];
+            if bj == usize::MAX || o > bo || (o == bo && cur[j] < cur[bj]) {
+                bo = o;
+                bj = j;
+            }
+        }
+        (bo, bj)
+    };
+
+    for i in 0..n0 {
+        for j in 0..n0 {
+            if i != j {
+                ov[i][j] = overlap(&cur[i], &cur[j]);
+            }
+        }
+        let (bo, bj) = recompute_row_best(i, &cur, &active, &ov);
+        row_best_ov[i] = bo;
+        row_best_j[i] = bj;
+    }
+
+    while alive > 1 {
+        let mut best_ov = 0usize;
+        let mut best_i = usize::MAX;
+        let mut best_j = usize::MAX;
+        for i in 0..cur.len() {
+            if !active[i] {
+                continue;
+            }
+            let o = row_best_ov[i];
+            let j = row_best_j[i];
+            if best_i == usize::MAX
+                || o > best_ov
+                || (o == best_ov
+                    && (cur[i] < cur[best_i] || (cur[i] == cur[best_i] && cur[j] < cur[best_j])))
+            {
+                best_ov = o;
+                best_i = i;
+                best_j = j;
+            }
+        }
+        let mut merged = cur[best_i].clone();
+        merged.extend_from_slice(&cur[best_j][best_ov..]);
+        active[best_i] = false;
+        active[best_j] = false;
+        alive -= 2;
+
+        let mut absorbed = false;
+        let mut removed = vec![best_i, best_j];
+        for k in 0..cur.len() {
+            if !active[k] {
+                continue;
+            }
+            if contains_subslice(&cur[k], &merged) {
+                absorbed = true;
+                break;
+            }
+        }
+        if !absorbed {
+            for k in 0..cur.len() {
+                if active[k] && contains_subslice(&merged, &cur[k]) {
+                    active[k] = false;
+                    alive -= 1;
+                    removed.push(k);
+                }
+            }
+            cur[best_i] = merged;
+            active[best_i] = true;
+            alive += 1;
+            for k in 0..cur.len() {
+                if !active[k] || k == best_i {
+                    continue;
+                }
+                ov[best_i][k] = overlap(&cur[best_i], &cur[k]);
+                ov[k][best_i] = overlap(&cur[k], &cur[best_i]);
+            }
+            let (bo, bj) = recompute_row_best(best_i, &cur, &active, &ov);
+            row_best_ov[best_i] = bo;
+            row_best_j[best_i] = bj;
+        }
+
+        for k in 0..cur.len() {
+            if !active[k] || (!absorbed && k == best_i) {
+                continue;
+            }
+            let old_j = row_best_j[k];
+            if !active[old_j] || removed.contains(&old_j) {
+                let (bo, bj) = recompute_row_best(k, &cur, &active, &ov);
+                row_best_ov[k] = bo;
+                row_best_j[k] = bj;
+            } else if !absorbed {
+                let o = ov[k][best_i];
+                if o > row_best_ov[k]
+                    || (o == row_best_ov[k] && cur[best_i] < cur[row_best_j[k]])
+                {
+                    row_best_ov[k] = o;
+                    row_best_j[k] = best_i;
+                }
+            }
+        }
+    }
+
+    let last = active.iter().position(|&a| a).unwrap();
+    cur[last].clone()
+}
+
 /// A valid Greedy execution on `counterexample_instance(r, p_param)`: every step merges a
 /// pair of true maximum overlap among all pairs, and ties are broken toward the chain
 /// `T_i = <X_i, Y_i, U_i, V_i, Z_i>` used in the proof of Theorem 4.1.

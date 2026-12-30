@@ -28,6 +28,7 @@ pub mod greedy;
 pub mod improve;
 pub mod instances;
 pub mod rng;
+pub mod sam;
 pub mod solver;
 pub mod strings;
 pub mod vocab;
@@ -60,11 +61,12 @@ impl Solution {
     }
 }
 
-/// Runs the full pipeline: the 2-approximation, then trim, then Or-Opt(1..3).
+/// Runs the full pipeline: the 2-approximation, then trim, then O(n) cyclic rotation, then Or-Opt(1..3).
 pub fn solve(strings: &[Vec<u8>]) -> Solution {
     let res = solver::solve_scs_2approx(strings);
     let (_, order) = improve::trim_superstring(&res.superstring, strings);
-    let (superstring, _) = improve::improve_or_opt(&order, 3, 50);
+    let rot_order = improve::best_cyclic_rotation(&order);
+    let (superstring, _) = improve::improve_or_opt(&rot_order, 3, 50);
     Solution {
         superstring,
         w: res.w_bound,

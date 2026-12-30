@@ -105,3 +105,75 @@ fn greedy_counterexample_matches_theorem_4_1() {
         }
     }
 }
+
+#[test]
+fn cyclic_rotation_fixes_rotated_kmer_path() {
+    use scs2approx::improve::{best_cyclic_rotation, merge_order};
+    let genome = b"ACGTTGCATGTCGCATGATGCATGAGAGCT";
+    let kmers: Vec<Vec<u8>> = genome.windows(10).map(|w| w.to_vec()).collect();
+    // Rotate the optimal order by half so Or-Opt(1..3) alone would stall
+    let mid = kmers.len() / 2;
+    let mut rotated = Vec::new();
+    rotated.extend_from_slice(&kmers[mid..]);
+    rotated.extend_from_slice(&kmers[..mid]);
+    assert!(merge_order(&rotated).len() > genome.len());
+    let fixed = best_cyclic_rotation(&rotated);
+    assert_eq!(merge_order(&fixed).len(), genome.len());
+}
+
+#[test]
+fn greedy_fast_matches_reference_byte_for_byte() {
+    use scs2approx::greedy::solve_greedy_fast;
+    let mut rng = Rng::new(123);
+    for i in 0..200 {
+        let alpha: &[u8] = [&b"01"[..], &b"abc"[..], &b"ACGT"[..]][i % 3];
+        let s = random_instance(&mut rng, alpha, 3, 12, 3, 10);
+        if s.len() < 2 {
+            continue;
+        }
+        assert_eq!(solve_greedy_fast(&s), solve_greedy(&s, 0), "mismatch on inst {}", i);
+    }
+}
+
+#[test]
+fn sam_linear_lower_bound_invariants() {
+    use scs2approx::counts::compute_forced_counts;
+    use scs2approx::sam::compute_w_sam;
+    use scs2approx::vocab::Vocab;
+    let mut rng = Rng::new(456);
+    let mut checked = 0usize;
+    let mut eq_wmax = 0usize;
+    while checked < 300 {
+        let alpha: &[u8] = [&b"01"[..], &b"abc"[..], &b"ACGT"[..]][checked % 3];
+        let s = random_instance(&mut rng, alpha, 3, 10, 3, 9);
+        if s.len() < 2 {
+            continue;
+        }
+        checked += 1;
+        let req = preprocess(&s);
+        let vocab = Vocab::build(&req);
+        let fc = compute_forced_counts(&vocab);
+        let opt = solve_exact_dp(&req);
+        let sam = compute_w_sam(&req);
+        // Exact GSAM substring-count invariant: every single distinct substring accounted for!
+        assert_eq!(sam.n_substrings, vocab.size() - 1, "GSAM substring count mismatch on {:?}", req);
+        assert!(sam.w_sam_1 <= sam.w_sam, "w_sam_1 > w_sam");
+        assert!(sam.w_sam <= fc.w_max, "W_sam {} > W_max {} on {:?}", sam.w_sam, fc.w_max, req);
+        assert!(sam.w_sam <= opt, "W_sam {} > OPT {} on {:?}", sam.w_sam, opt, req);
+        if sam.w_sam == fc.w_max {
+            eq_wmax += 1;
+        }
+    }
+    // Also check larger shotgun reads (r=24, n=120) and long reads (r=100, n=250)
+    for &(g, n, r, rep) in &[(500usize, 120usize, 24usize, 7usize), (2000, 320, 30, 8), (6250, 250, 100, 12)] {
+        let (reads, _) = scs2approx::instances::dna_shotgun_reads(g, n, r, rep, 1000);
+        let req = preprocess(&reads);
+        let vocab = Vocab::build(&req);
+        let fc = compute_forced_counts(&vocab);
+        let sam = compute_w_sam(&req);
+        assert_eq!(sam.n_substrings, vocab.size() - 1);
+        assert!(sam.w_sam <= fc.w_max);
+        assert_eq!(sam.w_sam, fc.w_max, "W_sam differed from W_max on shotgun G={} r={}", g, r);
+    }
+    assert!(eq_wmax >= 100, "W_sam matched W_max on only {}/300", eq_wmax);
+}

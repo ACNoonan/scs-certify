@@ -28,6 +28,33 @@ pub fn trim_superstring(superstring: &[u8], strings: &[Vec<u8>]) -> (Vec<u8>, Ve
     (trimmed, ord)
 }
 
+/// O(n) cyclic rotation of a string ordering: cuts the implied cycle at the smallest
+/// adjacent overlap so rotated Euler tours do not trap Or-Opt(1..3).
+/// Strictly non-increasing in merged length (keeps the <= 2*OPT guarantee).
+pub fn best_cyclic_rotation(order: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let n = order.len();
+    if n <= 1 {
+        return order.to_vec();
+    }
+    let mut best_c = n - 1;
+    let mut min_drop = overlap(&order[n - 1], &order[0]);
+    for c in 0..(n - 1) {
+        let ov = overlap(&order[c], &order[c + 1]);
+        if ov < min_drop {
+            min_drop = ov;
+            best_c = c;
+        }
+    }
+    if best_c == n - 1 {
+        return order.to_vec();
+    }
+    let start = best_c + 1;
+    let mut out = Vec::with_capacity(n);
+    out.extend_from_slice(&order[start..]);
+    out.extend_from_slice(&order[..start]);
+    out
+}
+
 pub fn improve_or_opt(order: &[Vec<u8>], max_seg: usize, max_passes: usize) -> (Vec<u8>, Vec<Vec<u8>>) {
     let n = order.len();
     if n <= 1 {

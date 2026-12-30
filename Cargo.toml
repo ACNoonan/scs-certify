@@ -38,3 +38,7 @@ path = "figures/figures.rs"
 [[bin]]
 name = "cycle_cover"
 path = "cycle_cover/cycle_cover.rs"
+
+[[bin]]
+name = "scs-certify"
+path = "certify/scs_certify.rs"
