@@ -14,8 +14,15 @@ an exact branch-and-bound mode, and a linear-time containment verifier:
   for equal-length ACGT `k`-mers with `2 <= k <= 64`).
 - **Component-Rauzy lower bound (`LB_Rauzy`):** exact `O(N alpha(n))` time and `O(N)`
   memory via SA-IS, Kasai LCP, and a downward DSU sweep, without enumerating substrings.
-- **Open-path assignment bound (`AP_open`) and exact ATSP Branch-and-Bound (`--exact`):**
-  pure-Rust Carpaneto–Toth solver with exact integer dual checks.
+- **Exact Sparse Branch-and-Cut MILP and Held-Karp BnB (`--exact`):** pure-Rust bounded-variable
+  Dual Simplex + fractional Dijkstra cycle separation over the sparse positive-overlap graph `E_+`
+  with zero floating-point trust (every pruning bound and Farkas infeasibility proof is verified in
+  exact `i128` integer arithmetic via Neumaier–Shcherbina dual certification), plus exact `i64`
+  Held-Karp Lagrangian ATSP Branch-and-Bound fallback for dense graphs.
+- **Biological variants (`--cyclic` and `--rc`):** circular genome/plasmid SCS (`W_sam_1`,
+  `CC_cyc`, `HK_dual_cyc`, closed 2-bit De Bruijn Euler tour, exact wrap verifier) and
+  double-stranded DNA reverse-complement SCS (`W_sam_RC`, `AP_RC`, depot-free `2n x 2n`
+  `HK_dual_RC`, strand-disjoint component collapse, exact `W + '#' + rc(W)` verifier).
 - **Heuristics:** 2-approximation + trim + `O(n)` cyclic rotation + Or-Opt/Or-Opt+,
   `O(L)` Aho-Corasick Greedy, and `M_0` Multi-Cut cycle opening.
 - **Verification:** `O(L + |T|)` Aho-Corasick check that every output contains every input
@@ -32,7 +39,7 @@ scs-certify --self-test
 From a local clone:
 
 ```bash
-cargo test                                         # 23 tests (invariants, witnesses, doc-test)
+cargo test                                         # 27 tests (invariants, witnesses, unit, doc-test)
 cargo run --release --bin scs-certify -- --self-test
 ./reproduce.sh                                     # rebuilds all *_RESULTS.txt files
 ```
@@ -71,19 +78,27 @@ cargo run --release --bin scs-certify -- --compact reads.fa --fasta --out supers
 # Extract unique ACGT 31-mers from a FASTA/FASTQ genome and write a wrapped FASTA superstring
 cargo run --release --bin scs-certify -- --fasta --kmers 31 --acgt genome.fa --out-fasta superstring.fa
 
-# Enable pure-Rust exact Carpaneto-Toth ATSP Branch-and-Bound when a gap remains
+# Enable pure-Rust exact i128-certified Sparse MILP / Held-Karp BnB when a gap remains
 cargo run --release --bin scs-certify -- --exact input.txt --json
+
+# Circular genome / plasmid SCS (wrap-around containment verified)
+cargo run --release --bin scs-certify -- --cyclic --fasta --kmers 31 --acgt plasmid.fa --json
+
+# Double-stranded DNA SCS with reverse complements (exact exact-MILP optional via --exact)
+cargo run --release --bin scs-certify -- --rc --exact reads.fa --json
 ```
 
-(`reads.fa`, `genome.fa`, and `input.txt` above are example paths to your own UTF-8 input files.)
+(`reads.fa`, `genome.fa`, `plasmid.fa`, and `input.txt` above are example paths to your own UTF-8 input files.)
 Without `--json`, `scs-certify` writes the superstring to stdout (or to `<file>` with
 `-o` / `--out <file>` or `--out-fasta <file>`) and the certificate summary to stderr.
 File inputs automatically detect `.fa`/`.fna`/`.fasta` as FASTA and `.fq`/`.fastq` as
 FASTQ unless overridden; stdin defaults to line-delimited strings.
-Flags: `--compact`, `--exact` (`n_req <= 400`, default budget `50,000` nodes / `5 s`),
+Flags: `--compact`, `--cyclic`, `--rc`, `--exact` (pure-Rust exact Sparse MILP for `|E_+| <= 600`
+plus Held-Karp BnB fallback for `n_req <= 400`, or `n_req <= 200` for `--rc`),
 `--fasta`, `--fastq` (standard 4-line FASTQ; pipe gzipped files with `gunzip -c reads.fq.gz | scs-certify --fastq`),
 `--kmers <k>`, `--acgt`, `--json`, `-o` / `--out <file>`, `--out-fasta <file>`,
 `--no-greedy`, `--no-multicut`, `--self-test`, `--help`.
+(`--cyclic` and `--rc` are mutually exclusive.)
 `scs-certify` checks containment of every raw input string before printing a result and
 reports exact rational ratio (`len / lb`) and gap (`(len - lb) / lb`) in `u128` arithmetic.
 
@@ -98,7 +113,9 @@ reports exact rational ratio (`len / lb`) and gap (`(len - lb) / lb`) in `u128` 
 | `LB_Rauzy` & `O(N + nnz)` APSP | `src/rauzy.rs` | Exact `O(N alpha(n))` Component-Rauzy bound via SA-IS + LCP + DSU |
 | `O(L)` preprocess, Greedy, verify | `src/linear.rs` | Aho-Corasick substring removal, linear Greedy, and `O(L + \|T\|)` verifier |
 | `M_0` Multi-Cut & `AP_open` | `src/multicut.rs` | Iterated 2-cut cycle patching + `T_pair`/`T_3chain` opening + dual-verified `AP_open` |
-| Exact ATSP Branch-and-Bound | `src/bnb.rs` | Pure-Rust Carpaneto–Toth exact solver (`--exact`) |
+| Exact Sparse Branch-and-Cut MILP | `src/milp.rs` | Pure-Rust bounded-variable Dual Simplex + Dijkstra fractional cycle separation + exact `i128` Neumaier–Shcherbina dual & Farkas verification for Open, Cyclic, and DNA-RC (`--exact`) |
+| Held-Karp Lagrangian BnB | `src/bnb.rs` | Pure-Rust exact `i64` Held-Karp subtour dual + reduced-cost fixing + Carpaneto–Toth BnB fallback |
+| Cyclic SCS & DNA SCS-RC | `src/variants.rs` | Circular genome (`--cyclic`) and double-stranded DNA reverse-complement (`--rc`) bounds, heuristics, exact solvers, and linear-time verifiers |
 | Trim, cyclic cut, Or-Opt, Or-Opt+ | `src/improve.rs` | Monotone post-processing (preserves the factor-2 bound) |
 | Held-Karp exact DP (`n <= 18`) | `src/exact.rs` | Independent exact reference for small-instance verification |
 
@@ -335,6 +352,38 @@ Summary across all 16 datasets (`v0.3.0` interleaved runs):
   Chukhin instances, and returned length 59 (`73.5%` gap) on `LocalTrap_k8` and 645 (`4.4%`
   gap) on `intersp_n80_r32`.
 
+### 8. DNA SCS-RC (`--rc`), Cyclic SCS (`--cyclic`), and pure-Rust exact Sparse MILP
+
+`v0.4.0` extends `scs-certify` to circular genomes (`--cyclic`) and double-stranded DNA
+reads (`--rc`), backed by the zero-dependency `i128`-certified Sparse Branch-and-Cut MILP
+(`src/milp.rs`) and exact `i64` Held-Karp dual bounds (`HK_dual_cyc`, `HK_dual_RC`).
+
+- **Real circular bacteriophage & double-stranded DNA reads (`phiX174`, `NC_001422.1`):**
+  - `phiX174_circular_k31` (`n = 5,386` circular 31-mers): `--cyclic` certifies **`5,386 / 5,386`
+    (`0.000%` OPT, `-30 bp` vs open `5,416`) in `3.4 ms`** via `euler_dbg_cyc` and `W_sam_1`.
+  - `phiX174_ds_reads_250_r100` (`250` 100-bp reads, 50/50 +/- strands, `seed=42`): `--rc`
+    certifies **`5,349 / 5,349` (`0.000%` OPT, `-4,258 bp` / `44.3%` shorter than open `9,607`)
+    in `170 ms`** via `W_sam_RC`.
+- **Adversarial `N = 54` 3-XOR integrality-gap benchmarks (`P4b`, SAT/UNSAT/mixed) vs HiGHS
+  (`scipy.optimize.milp` on the same sparse `E_+` formulation, same laptop):**
+  Every `N = 54` P4b instance (6 DNA-RC + 3 Cyclic + Open UNSAT) plus the `N = 48` closed ring
+  (`NC_V2b`) and cross-strand/triangle negative controls (`NC_V1b`, `NC_V2a`) certifies
+  **`0.000%` exact OPT** in `0.1–131 ms` (`0–79` BnC nodes), **`5.3x` to `398x` faster than HiGHS**:
+
+| Instance | Mode | `n`, `L` | HiGHS MILP OPT (ms) | `scs-certify --exact` `\|W\| / LB` (gap, nodes, ms) | Speedup vs HiGHS |
+|---|---|---:|---:|---:|---:|
+| `P4b_AC_N54_b0000` (SAT) | `--rc` | `54`, `336` | `11,816` (`1,285 ms`) | **`11,816 / 11,816` (`0.000%`, `3n`, `65.7 ms`)** | **`19.6x`** |
+| `P4b_AC_N54_b0011` (UNSAT) | `--rc` | `54`, `336` | `11,928` (`1,500 ms`) | **`11,928 / 11,928` (`0.000%`, `79n`, `61.2 ms`)** | **`24.5x`** |
+| `P4b_AC_N54_b0001` | `--rc` | `54`, `336` | `11,872` (`479 ms`) | **`11,872 / 11,872` (`0.000%`, `15n`, `90.0 ms`)** | **`5.3x`** |
+| `P4b_All4Base_N54_b0000` (SAT) | `--rc` | `54`, `576` | `20,256` (`649 ms`) | **`20,256 / 20,256` (`0.000%`, `3n`, `109.4 ms`)** | **`5.9x`** |
+| `P4b_All4Base_N54_b0011` (UNSAT) | `--rc` | `54`, `576` | `20,448` (`2,991 ms`) | **`20,448 / 20,448` (`0.000%`, `79n`, `113.8 ms`)** | **`26.3x`** |
+| `P4b_All4Base_N54_b0001` | `--rc` | `54`, `576` | `20,352` (`800 ms`) | **`20,352 / 20,352` (`0.000%`, `15n`, `130.5 ms`)** | **`6.1x`** |
+| `P4b_Bin_N54_b0000` (SAT) | `--cyclic` | `54`, `336` | `11,816` (`290 ms`) | **`11,816 / 11,816` (`0.000%`, `3n`, `28.8 ms`)** | **`10.1x`** |
+| `P4b_Bin_N54_b0011` (UNSAT) | `--cyclic` | `54`, `336` | `11,928` (`3,118 ms`) | **`11,928 / 11,928` (`0.000%`, `79n`, `29.7 ms`)** | **`105.0x`** |
+| `P4b_Bin_N54_b0001` | `--cyclic` | `54`, `336` | `11,872` (`11,272 ms`) | **`11,872 / 11,872` (`0.000%`, `15n`, `28.3 ms`)** | **`398.3x`** |
+| `NC_V2b_closed_ring_N48` | `--cyclic` | `48`, `336` | `10,304` (`860 ms`) | **`10,304 / 10,304` (`0.000%`, `0n`, `12.3 ms`)** | **`69.9x`** |
+| `P4b_Bin_N54_b0011` (UNSAT) | Open | `54`, `336` | `11,928` | **`11,928 / 11,928` (`0.000%`, `79n`, `63.8 ms`)** | — |
+
 ## Limits
 
 - **Worst-case 2x guarantee applies only when the full-trie 2-approximation runs; `euler_sam`
@@ -355,12 +404,15 @@ Summary across all 16 datasets (`v0.3.0` interleaved runs):
   on short strings (`435/1,000` exact matches in section 6). `LB_Rauzy` counts each
   distinct `m`-mer once, so it loosens on forced-multiplicity shared repeats and on short
   variable-length string tables. A ratio above 1 means "not proven", not "not optimal".
-- **Exact solvers have practical size limits.** Held-Karp DP stops at `n = 18`. Exact ATSP
-  BnB (`--exact`) is capped at `n <= 400` and bounded by node/time limits; instances with
-  large AP relaxation gaps can exhaust the budget without closing the gap.
-- **Unidirectional exact SCS only.** This tool solves exact, single-strand Shortest Common
-  Superstring. It is not a noisy long-read genome assembler and does not handle reverse
-  complements or sequencing errors.
+- **Exact solvers have practical size limits.** Held-Karp DP stops at `n = 18` (`n = 11` for
+  DNA-RC). The pure-Rust Sparse MILP (`--exact`) handles sparse positive-overlap graphs up to
+  `|E_+| <= 600` (with Held-Karp BnB fallback up to `n <= 400`, or `n <= 200` for `--rc`),
+  bounded by node/time limits; large dense or high-integrality-gap instances can still exhaust
+  the budget without closing the gap.
+- **Error-free exact SCS only.** This tool solves exact, error-free Open SCS, Cyclic SCS
+  (`--cyclic`), and double-stranded DNA SCS-RC (`--rc`, ACGT alphabet). It is not a noisy
+  long-read genome assembler and does not handle sequencing errors or combined circular+RC
+  (`--cyclic --rc`) mode.
 
 ## Layout
 
