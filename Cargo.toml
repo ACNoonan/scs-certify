@@ -1,6 +1,6 @@
 [package]
 name = "scs-certify"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Shortest Common Superstring 2-approximation, linear-memory bounds (W_sam, LB_Rauzy), M_0 Multi-Cut, and exact ATSP BnB with per-instance optimality certificates"
 license = "MIT"
