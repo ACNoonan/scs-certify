@@ -39,7 +39,7 @@ scs-certify --self-test
 From a local clone:
 
 ```bash
-cargo test                                         # 27 tests (invariants, witnesses, unit, doc-test)
+cargo test                                         # 28 tests (invariants, witnesses, unit, doc-test)
 cargo run --release --bin scs-certify -- --self-test
 ./reproduce.sh                                     # rebuilds all *_RESULTS.txt files
 ```
@@ -84,20 +84,23 @@ cargo run --release --bin scs-certify -- --exact input.txt --json
 # Circular genome / plasmid SCS (wrap-around containment verified)
 cargo run --release --bin scs-certify -- --cyclic --fasta --kmers 31 --acgt plasmid.fa --json
 
-# Double-stranded DNA SCS with reverse complements (exact exact-MILP optional via --exact)
+# Double-stranded DNA SCS with reverse complements (exact Sparse MILP optional via --exact)
 cargo run --release --bin scs-certify -- --rc --exact reads.fa --json
+
+# FMSI-compatible canonical k-mer masked superstring (min-one or max-one mask, zero GLPK)
+cargo run --release --bin scs-certify -- --rc --fasta --kmers 31 --acgt genome.fa --out-masked masked.fa --mask-mode min
 ```
 
 (`reads.fa`, `genome.fa`, `plasmid.fa`, and `input.txt` above are example paths to your own UTF-8 input files.)
 Without `--json`, `scs-certify` writes the superstring to stdout (or to `<file>` with
-`-o` / `--out <file>` or `--out-fasta <file>`) and the certificate summary to stderr.
+`-o` / `--out <file>`, `--out-fasta <file>`, or `--out-masked <file>`) and the certificate summary to stderr.
 File inputs automatically detect `.fa`/`.fna`/`.fasta` as FASTA and `.fq`/`.fastq` as
 FASTQ unless overridden; stdin defaults to line-delimited strings.
 Flags: `--compact`, `--cyclic`, `--rc`, `--exact` (pure-Rust exact Sparse MILP for `|E_+| <= 600`
 plus Held-Karp BnB fallback for `n_req <= 400`, or `n_req <= 200` for `--rc`),
 `--fasta`, `--fastq` (standard 4-line FASTQ; pipe gzipped files with `gunzip -c reads.fq.gz | scs-certify --fastq`),
 `--kmers <k>`, `--acgt`, `--json`, `-o` / `--out <file>`, `--out-fasta <file>`,
-`--no-greedy`, `--no-multicut`, `--self-test`, `--help`.
+`--out-masked <file>`, `--mask-mode min|max`, `--no-greedy`, `--no-multicut`, `--self-test`, `--help`.
 (`--cyclic` and `--rc` are mutually exclusive.)
 `scs-certify` checks containment of every raw input string before printing a result and
 reports exact rational ratio (`len / lb`) and gap (`(len - lb) / lb`) in `u128` arithmetic.
@@ -110,6 +113,7 @@ reports exact rational ratio (`len / lb`) and gap (`(len - lb) / lb`) in `u128` 
 | `W_max`, `W_comp` | `src/counts.rs` | Per-length and per-component forced-count lower bounds ([docs/theory.md](docs/theory.md)) |
 | `W_sam`, `O(L)` `W_max`, `euler_sam` | `src/sam.rs` | `O(L)` Generalized Suffix Automaton bounds (`W_sam` and exact period-rule `W_max`, flat `Small4` table + CSR Euler + `std::thread::scope`) with `O(L)` 2-cut cycle splicing |
 | 2-bit De Bruijn `k`-mer fast path | `src/kmer.rs` | Exact `O(n + B*k)` 2-bit (`u64`/`u128`) `DBG(S) U G_c` Euler solver, exact `W_sam`, and rolling 2-bit containment check for ACGT `k`-mers (`2 <= k <= 64`) |
+| 2-bit Bidirected `k`-mer RC & FMSI mask | `src/kmer_rc.rs` | `O(n * k)` 2-bit Bidirected simplitigs + bucketed `BiGreedy`, exact 2-bit `W_sam_RC`, rolling 2-bit RC verifier, and FMSI-compatible `min-one`/`max-one` case-masked FASTA (`--out-masked`) for canonical ACGT `k`-mers (`2 <= k <= 63`) |
 | `LB_Rauzy` & `O(N + nnz)` APSP | `src/rauzy.rs` | Exact `O(N alpha(n))` Component-Rauzy bound via SA-IS + LCP + DSU |
 | `O(L)` preprocess, Greedy, verify | `src/linear.rs` | Aho-Corasick substring removal, linear Greedy, and `O(L + \|T\|)` verifier |
 | `M_0` Multi-Cut & `AP_open` | `src/multicut.rs` | Iterated 2-cut cycle patching + `T_pair`/`T_3chain` opening + dual-verified `AP_open` |
@@ -383,6 +387,31 @@ reads (`--rc`), backed by the zero-dependency `i128`-certified Sparse Branch-and
 | `P4b_Bin_N54_b0001` | `--cyclic` | `54`, `336` | `11,872` (`11,272 ms`) | **`11,872 / 11,872` (`0.000%`, `15n`, `28.3 ms`)** | **`398.3x`** |
 | `NC_V2b_closed_ring_N48` | `--cyclic` | `48`, `336` | `10,304` (`860 ms`) | **`10,304 / 10,304` (`0.000%`, `0n`, `12.3 ms`)** | **`69.9x`** |
 | `P4b_Bin_N54_b0011` (UNSAT) | Open | `54`, `336` | `11,928` | **`11,928 / 11,928` (`0.000%`, `79n`, `63.8 ms`)** | — |
+
+### 9. Masked Superstrings (`--out-masked`) vs `kmercamel` (Bidirectional & Unidirectional)
+
+`v0.5.0` adds `src/kmer_rc.rs` (2-bit Bidirected De Bruijn + `BiGreedy` + 2-bit `W_sam_RC`
++ `euler_dbg_rc`) and FMSI-compatible case-masked FASTA output (`--out-masked <file>
+--mask-mode min|max`, zero GLPK dependency). Across 18 full and subsampled (`25%`, `10%`,
+`seed = 42`) NCBI RefSeq `k = 31` datasets (9 bidirectional canonical + 9 unidirectional,
+every output masked FASTA independently decoded with `0` FN and `0` FP):
+
+- **Certified `0.000%` OPT:** **`11/18`** (`3/9` BIDIR + `8/9` UNIDIR) vs `kmercamel`'s **`2/18`** (`0/9` BIDIR + `2/9` UNIDIR).
+- **Length:** **`5W–12T–1L`** (shorter on `HTT_100pct` BIDIR `-23 bp`, `HTT_100pct` UNIDIR `-27 bp`, `SARS2_10pct` UNIDIR `-1 bp`, `Scer_chrI_100pct` UNIDIR `-98 bp`, `Scer_chrI_25pct` UNIDIR `-27 bp`; 1 loss of `4 bp` / `0.002%` on `Scer_chrI_100pct` BIDIR).
+- **Lower-bound tightness:** **`7W–11T–0L`** vs `kmercamel lowerbound` (never weaker).
+
+| Dataset | Mode | `n_unique` | `kmercamel` `len/LB` (gap, ms) | `scs-certify` `len/LB` (gap, ms) |
+|---|---|---:|---:|---:|
+| `phiX174_100pct` | BIDIR | `5,356` | `5,386 / 5,384` (`0.037%`, `14.0 ms`) | **`5,386 / 5,386` (`0.000%` OPT, `12.4 ms`)** |
+| `phiX174_25pct` | BIDIR | `1,339` | `5,383 / 5,381` (`0.037%`, `15.2 ms`) | **`5,383 / 5,382` (`0.019%`, `12.9 ms`)** |
+| `HTT_100pct` | BIDIR | `13,436` | `13,491 / 13,467` (`0.178%`, `13.3 ms`) | **`13,468 / 13,468` (`0.000%` OPT, `-23 bp`, `23.7 ms`)** |
+| `HTT_25pct` | BIDIR | `3,359` | `13,455 / 13,451` (`0.030%`, `22.1 ms`) | **`13,455 / 13,452` (`0.022%`, `22.8 ms`)** |
+| `HTT_25pct` | UNIDIR | `3,359` | `13,455 / 13,452` (`0.022%`, `17.0 ms`) | **`13,455 / 13,455` (`0.000%` OPT, `47.1 ms`)** |
+| `SARS2_100pct` | BIDIR | `29,871` | `29,901 / 29,900` (`0.003%`, `21.1 ms`) | **`29,901 / 29,901` (`0.000%` OPT, `61.2 ms`)** |
+| `SARS2_10pct` | UNIDIR | `2,987` | `28,296 / 28,295` (`0.004%`, `25.1 ms`) | **`28,295 / 28,295` (`0.000%` OPT, `-1 bp`, `21.1 ms`)** |
+| `Scer_chrI_100pct` | BIDIR | `221,918` | `225,247 / 225,192` (`0.024%`, `87.2 ms`) | `225,251 / 225,192` (`0.026%`, `535 ms` hot) |
+| `Scer_chrI_25pct` | BIDIR | `56,410` | `224,082 / 224,061` (`0.009%`, `1,259 ms`) | **`224,082 / 224,061` (`0.009%`, `337–976 ms`)** |
+| `Scer_chrI_25pct` | UNIDIR | `56,748` | `227,483 / 227,456` (`0.012%`, `358 ms`) | **`227,456 / 227,456` (`0.000%` OPT, `-27 bp`)** |
 
 ## Limits
 

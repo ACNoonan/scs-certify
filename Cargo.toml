@@ -1,8 +1,8 @@
 [package]
 name = "scs-certify"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
-description = "Certified Shortest Common Superstring (Open, Cyclic, and double-stranded DNA-RC) with linear-memory bounds, M_0 Multi-Cut, and zero-dependency exact i128-certified Sparse MILP"
+description = "Certified Shortest Common Superstring (Open, Cyclic, DNA-RC, and FMSI masked k-mer superstrings) with linear-memory bounds, M_0 Multi-Cut, and zero-dependency exact i128-certified Sparse MILP"
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/ACNoonan/scs-certify"
