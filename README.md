@@ -29,7 +29,7 @@ cargo run --release --bin scs-certify -- --self-test
 
 ## Use it
 
-### Library
+### Library (crate `scs2approx`)
 
 ```rust
 let reads: Vec<Vec<u8>> = ["GATTACA", "TACAGA", "AGATT"]
@@ -43,24 +43,31 @@ sol.certified_ratio();        // |superstring| / lower_bound, an upper bound on 
 sol.is_certified_optimal();   // true when the two meet
 ```
 
-Direct entry points for the compact and certifying modules live in `scs2approx::sam`,
-`scs2approx::rauzy`, `scs2approx::linear`, `scs2approx::multicut`, and `scs2approx::bnb`.
+`scs2approx::solve` runs the full-trie 2-approximation followed by trim, `O(n)` cyclic
+rotation, and `Or-Opt(1..3)`, returning `W_max`. It does not auto-switch to compact mode or
+invoke `LB_Rauzy`, `M_0` Multi-Cut, or exact BnB; those are orchestrated in `scs-certify`
+or called directly through `scs2approx::sam`, `scs2approx::rauzy`, `scs2approx::linear`,
+`scs2approx::multicut`, and `scs2approx::bnb`.
 
 ### CLI (`scs-certify`)
 
 ```bash
-# Line-delimited strings (or --fasta for FASTA input)
+# Line-delimited strings on stdin (writes JSON certificate to stdout)
 printf "GATTACA\nTACAGA\nAGATT\n" | cargo run --release --bin scs-certify -- --json
 
-# Force linear-memory O(L) compact mode (W_sam + LB_Rauzy + Aho-Corasick Greedy)
-cargo run --release --bin scs-certify -- --compact reads.fa --fasta --out superstring.txt
+# Force compact mode on a FASTA file (superstring to stdout, summary to stderr)
+cargo run --release --bin scs-certify -- --compact reads.fa --fasta > superstring.txt
 
 # Enable pure-Rust exact Carpaneto-Toth ATSP Branch-and-Bound when a gap remains
 cargo run --release --bin scs-certify -- --exact input.txt --json
 ```
 
+(`reads.fa` and `input.txt` above are example paths to your own UTF-8 input files.)
+Without `--json`, `scs-certify` writes the superstring to stdout and the certificate summary
+to stderr. Flags: `--compact`, `--exact` (`n_req <= 400`, default budget `50,000` nodes / `5 s`),
+`--fasta`, `--json`, `--no-greedy`, `--no-multicut`, `--self-test`, `--help`.
 `scs-certify` checks containment of every raw input string before printing a result and
-reports exact rational gaps (`len / lb`) in `u128` arithmetic.
+reports exact rational ratio (`len / lb`) and gap (`(len - lb) / lb`) in `u128` arithmetic.
 
 ## Components
 
@@ -78,14 +85,18 @@ reports exact rational gaps (`len / lb`) in `u128` arithmetic.
 
 ## Results
 
-Every number below comes from a committed `*_RESULTS.txt` file that `./reproduce.sh`
-rebuilds byte for byte. Timings are from one laptop (Apple M5) and will differ on yours.
+Deterministic counts, lengths, and ratios below come from committed `*_RESULTS.txt` files
+that `./reproduce.sh` rebuilds byte for byte (`--full` adds rows 7–9 of section 2).
+Timings come from committed `*_TIMINGS.txt` files on one laptop (Apple M5) and will differ
+on yours.
 
 ### 1. The inequalities hold against the exact optimum
 
 [exact_dp/exact_dp_RESULTS.txt](exact_dp/exact_dp_RESULTS.txt). 1,000 random instances
 of 3 to 10 strings, with the true optimum from a Held-Karp solver.
-`W <= W_max <= OPT <= output <= 2W` held on all 1,000.
+`W <= W_max <= OPT <= output <= 2W` held on all 1,000. Sections 1–4 benchmark the
+original `trim + Or-Opt` pipeline (without the `O(n)` cyclic rotation added in
+`scs2approx::solve()` and section 6).
 
 | | mean / OPT | worst / OPT | exactly optimal |
 |---|---|---|---|
@@ -123,6 +134,7 @@ matches the theorem's formula), and runs this pipeline on the same strings.
 | (10,60) | 50 | 1,313,079 | 5,710 | 6,122 | **6,122** | 12,985 | 2.121x | 277.1 s |
 
 The first six rows are the default run; `./reproduce.sh --full` adds the last three (about 10 minutes).
+The `time` column above comes from `greedy_counterexample/greedy_counterexample_full_TIMINGS.txt`.
 
 On every instance the output length equals `W_max`, so it is a shortest superstring.
 It is also 1 to 9 characters shorter than the superstring constructed in the theorem,
@@ -147,7 +159,7 @@ possible at this size, so ratios are against `W_max` and are upper bounds on the
 | 2,000 | 320 | 24,470 | 1.0169 | 1.0086 | 1.0172 |
 | 5,000 | 600 | 58,999 | 1.0080 | 1.0034 | 1.0066 |
 
-The largest row takes 27.1 ms per instance.
+The largest row takes 56.2 ms per instance (`dna_shotgun/dna_shotgun_TIMINGS.txt`).
 
 ![Output length over the lower bound](figures/dna_shotgun.svg)
 
@@ -181,8 +193,8 @@ ordering can save. On the same 1,000 instances as section 1:
 on any of the 1,000, but the two bounds are incomparable: on
 `{0111011, 011110111, 111001}` `CC+` is 16, the optimum, and `W_max` is 15. That happens
 when a string's own border (1 for `111001`) is shorter than the smallest overlap between
-two different strings (2). `W = CC` on every Greedy counterexample instance, and there
-`W_max` is the optimum while `CC+` stays at `W`.
+two different strings (2). `W = CC` on all five tested Greedy counterexample instances
+(`(2,4)` through `(6,21)`), and there `W_max` is the optimum while `CC+` stays at `W`.
 
 ### 6. Certify pipeline: `W_sam`, `LB_Rauzy`, `M_0` Multi-Cut, and exact BnB
 
@@ -191,7 +203,10 @@ two different strings (2). `W = CC` on every Greedy counterexample instance, and
 
 **1,000 random instances (`n = 3..10`, same seed as section 1):**
 All six lower bounds (`W`, `W_max`, `W_comp`, `W_sam`, `LB_Rauzy`, `AP_open`) hold
-`<= OPT` on `1,000 / 1,000`.
+`<= OPT` on `1,000 / 1,000`. Note: adding cyclic rotation before `Or-Opt` changes
+`2-approx` exact-OPT hits on this random set from `975` (section 1) to `969`, while the
+`744` certified-optimal count via `W_max` reflects taking the best of all three heuristics
+(which hits `OPT` on all `1,000`).
 
 | Metric | Count (of 1,000) |
 |---|---:|
@@ -209,25 +224,28 @@ All six lower bounds (`W`, `W_max`, `W_comp`, `W_sam`, `LB_Rauzy`, `AP_open`) ho
 **Multi-scale periodic staircases (`DualStair(M)`):** `LB_Rauzy` matches exact `OPT = 6M`
 directly where `W_max`, `W_comp`, and `AP_open` all stop at `4M + 2`:
 
-| `M` | `n` | `W` | `W_max` | `W_comp` | `AP_open` | `LB_Rauzy` | `M_0` Multi-Cut | Gap |
-|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 5 | 17 | 17 | 22 | 22 | 22 | **30** | **30** | 0% |
-| 8 | 26 | 26 | 34 | 34 | 34 | **48** | **48** | 0% |
-| 12 | 38 | 38 | 50 | 50 | 50 | **72** | **72** | 0% |
-| 15 | 47 | 47 | 62 | 62 | 62 | **90** | **90** | 0% |
+| `M` | `n` | `W` | `W_max` | `W_comp` | `AP_open` | `LB_Rauzy` | `Gr+OrO` | `M_0` Multi-Cut | Gap |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 5 | 17 | 17 | 22 | 22 | 22 | **30** | **30** | **30** | 0% |
+| 8 | 26 | 26 | 34 | 34 | 34 | **48** | **48** | **48** | 0% |
+| 12 | 38 | 38 | 50 | 50 | 50 | **72** | **72** | **72** | 0% |
+| 15 | 47 | 47 | 62 | 62 | 62 | **90** | **90** | **90** | 0% |
 
 **Local-search and single-cut traps:**
 - On the `3/2` local-search trap (`k = 3..8`, `OPT = 4k + 3`), both `2-approx + Or-Opt+`
   and `Greedy + Or-Opt+` stall at `6k + 2` (`20, 26, 32, 38, 44, 50`). `M_0` Multi-Cut
-  hits exact `OPT` (`15, 19, 23, 27, 31, 35`) on all 6, and `--exact` BnB proves each
-  in 1 node.
+  hits exact `OPT` (`15, 19, 23, 27, 31, 35`) on all 6. When `M_0` Multi-Cut is omitted
+  (as in `certify_bench`, or with `--no-multicut --exact` in `scs-certify`), exact BnB
+  proves each in 1 node.
 - On the `U5(r)` tandem-repeat flank trap (`r = 10, 20, 50`), Greedy outputs `157, 297, 717`
-  against exact `OPT = 92, 162, 372`; `M_0` Multi-Cut (with zero local search) outputs
-  `92, 162, 372` on all 3.
+  against exact `OPT = 92, 162, 372`; `M_0` Multi-Cut (run with 0 local-search passes)
+  outputs `92, 162, 372` on all 3.
 
 **Linear-memory `O(L)` compact scaling (`W_sam + LB_Rauzy + Aho-Corasick Greedy + verify`):**
 Inputs up to `10^6` bytes and `180.5M` distinct substrings run without building a full
-substring trie:
+substring trie (note: the benchmark table below runs only the linear-memory pipeline;
+the `scs-certify` CLI additionally runs `Or-Opt` for `n_req <= 1,500` and `M_0` Multi-Cut
+/ `AP_open` when a gap remains and `n_req <= 1,000`, unless `--no-multicut` is passed):
 
 | Instance | `n_req` | Bytes | Distinct substrings | SAM states | `W_sam` | `LB_Rauzy` | `Gr+rot` | Ratio | Total time |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -241,9 +259,10 @@ substring trie:
 
 - **Worst-case 2x guarantee applies only when the 2-approximation runs.** The full-trie
   2-approximation (`src/solver.rs`) stores every distinct substring (up to `O(sum |s_i|^2)`
-  memory). In `--compact` mode (or when `sum |s_i|^2 / 2 > 2.5M`), `scs-certify` skips
-  the full-trie 2-approximation and relies on the per-instance certificate
-  `|superstring| / max(W_sam, LB_Rauzy, AP_open)` instead.
+  memory). In `--compact` mode, or when `sum |s_i|(|s_i| + 1) / 2 > 2.5M` or `n_req > 3,500`,
+  `scs-certify` skips the full-trie 2-approximation and relies on the per-instance
+  certificate (`max(W_sam, LB_Rauzy)`, plus `AP_open` when a gap remains and `n_req <= 1,000`
+  and `--no-multicut` is not set).
 - **Local search and `M_0` Multi-Cut have no standalone worst-case guarantee.** The fuzzer
   finds 5-string instances where trim + Or-Opt stops 43% above optimal.
 - **Lower-bound certificates can be loose.** `W_sam` can be strictly weaker than `W_max`

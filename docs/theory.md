@@ -61,8 +61,9 @@ component, the adjacent pairs of any order form a set of paths, whose total over
 at most that of the component's best order. Concatenating the best order of each
 component achieves the sum. ∎
 
-`W_comp` is not always at least `W_max(S)`; the code uses it as a separate bound, and the
-fuzzer targets it directly (`fuzz/`, "min W_comp / OPT").
+Whether `W_max <= W_comp` always holds is listed as an open item in Section 9.2; the code
+computes `W_comp` as a separate bound, and the fuzzer targets `W_comp / OPT` directly
+(`fuzz/`, "min W_comp / OPT").
 
 ## 4. Post-processing keeps the guarantee
 
@@ -85,30 +86,37 @@ Define `m_sam(v)` in decreasing order of `len(v)` by
 
 where `is_req(v) = 1` if state `v` contains a string of `S` and `0` otherwise.
 
-**Claim.** For every common superstring `T` of `S`, every non-root state `v`, and every
-substring `w` in state `v`, `m_sam(v) <= N_T(w)`. Consequently,
+**Claim.** For a substring-free set `S`, every common superstring `T` of `S`, every
+non-root state `v`, and every substring `w` in state `v`, `m_sam(v) <= m(w) <= N_T(w)`.
+Consequently,
 
-    W_sam = max_{1 <= l <= L_max} ( (l - 1) + sum_{v : l in [min_len(v), len(v)]} m_sam(v) ) <= W_max <= OPT.
+    W_sam = max_{1 <= l <= L_max} ( (l - 1) + sum_{v : l in [min_len(v), len(v)]} m_sam(v) )
+          <= W_max <= OPT.
 
-**Proof.** Induct in decreasing order of `len(v)` (base case `is_req(v) = 1`: `w` is a
-suffix of a required string in `S`, so `N_T(w) >= 1`). For any `w` in state `v`:
-- Every right-extension `w a` lies in `next(v, a)` with `len(next(v, a)) > len(v)`, and
-  distinct characters `a` give disjoint occurrences of `w` in `T`, so
-  `N_T(w) >= sum_a N_T(w a) >= sum_a m_sam(next(v, a))`.
-- Every child state `p` with `link(p) = v` contains a unique left-extension `c_p w` of
-  length `|w| + 1` (since `len(v) >= |w|` and `min_len(p) = len(v) + 1`, wait: `p`
-  contains strings whose longest proper suffix in `v` has length `len(v)`, so every `w`
-  in `v` is a suffix of a unique string of length `len(v) + 1` in each child `p`, with
-  pairwise distinct preceding characters at offset `len(v) + 1` from the right). Those
-  left-extensions cannot occur at the same ending position in `T`, so
-  `N_T(w) >= sum_{link(p) = v} m_sam(p)`.
-Summing `m_sam(v)` across all lengths in `[len(link(v)) + 1, len(v)]` via a difference
-array takes `O(L)` time and memory and yields `W_sam <= OPT`. ∎
+**Proof.** Let `u` be the longest string in state `v` (`|u| = len(v)`). We first prove
+`m_sam(v) <= m(u)` by induction in decreasing order of `len(v)`:
+- If `is_req(v) = 1`, state `v` contains a string `s` of `S`. Every string in `v` is a
+  suffix of `u` (which is itself a substring of some string in `S`); because `S` is
+  substring-free, no proper suffix of `u` can lie in `S`, so `s = u` and `m(u) >= 1`.
+- For each right-extension transition `next(v, a)`, the string `u a` lies in `next(v, a)`
+  with `len(next(v, a)) >= len(v) + 1 > len(v)`. By induction `m_sam(next(v, a)) <= m(u a)`,
+  so `sum_a m_sam(next(v, a)) <= sum_a m(u a) <= m(u)`.
+- For each child state `p` with `link(p) = v`, every string in `p` has longest proper
+  suffix in `v` equal to `u`, so `p` contains a unique left-extension `c_p u` of length
+  `len(v) + 1` with pairwise distinct characters `c_p` across distinct children `p`.
+  Since `len(p) >= len(v) + 1 > len(v)`, induction gives `m_sam(p) <= m(c_p u)`, so
+  `sum_{link(p) = v} m_sam(p) <= sum_c m(c u) <= m(u)`.
+Hence `m_sam(v) <= m(u)`. For any shorter substring `w` in `v`, `w` is a suffix of `u`;
+since `m(x) >= sum_c m(c x)` at every step from `w` up to `u`, we have
+`m_sam(v) <= m(u) <= m(w) <= N_T(w)`. Summing `m_sam(v)` across all lengths in
+`[len(link(v)) + 1, len(v)]` via a difference array takes `O(L)` time and memory and
+yields `W_sam <= W_max <= OPT`. ∎
 
 Because a SAM merges all substrings in a state `v` under one count `m_sam(v)`, `W_sam` can
-be strictly smaller than `W_max` on short random strings (`435/1,000` matches in
-`certify/certify_bench_RESULTS.txt`), while matching `W_max` closely on longer reads and
-scaling to `10^6` input bytes (`> 180M` distinct substrings) in ~`100 ms`.
+be strictly smaller than `W_max` on short random strings (`435/1,000` exact matches in
+`certify/certify_bench_RESULTS.txt`). On the `~10^6`-byte scaling inputs in
+`certify/certify_bench_TIMINGS.txt` (up to `180.5M` distinct substrings), `W_sam` takes
+`122.6–414.2 ms` (`365.6–845.4 ms` for the full compact pipeline).
 
 ## 6. LB_Rauzy: Component-Rauzy lower bound in O(N alpha(n)) (`src/rauzy.rs`)
 
@@ -195,10 +203,9 @@ on the `3/2` local-search trap (`k = 3..8`) and `U5(r)` (`r = 10, 20, 50`).
 
 ## 9. Instance families and open items
 
-### 9.1 Checked by `tests/witnesses.rs` and `tests/invariants.rs`
+### 9.1 Checked by `tests/witnesses.rs`, `tests/invariants.rs`, and `certify/certify_bench.rs`
 
-Each statement below is asserted by a test on small members of the family. A test is not a
-proof; the proofs are maintained separately.
+Each statement below is checked computationally on the listed sizes, not proved here.
 
 - **Exact optimum on the Greedy counterexample family.** For the instance `S(r, P)` of
   arXiv:2609.01365, Theorem 4.1: `W = 5Pr + 27r^2 + r` and
@@ -215,7 +222,10 @@ proof; the proofs are maintained separately.
   at `6k + 2`, starting from the 2-approximation or from Greedy. Tested for `k` from 3 to 8.
   `M_0` Multi-Cut recovers `4k + 3` directly (`certify/certify_bench_RESULTS.txt`, Section 3a).
 - **Multi-scale periodic staircase `DualStair(M)`.** `LB_Rauzy = 6M = OPT` while
-  `W_max = W_comp = AP_open = 4M + 2`, tested for `M in {5, 8, 12, 15}`.
+  `W_max = W_comp = AP_open = 4M + 2`. `W_max` and `LB_Rauzy` are asserted for `M in {5, 8}`
+  in `tests/invariants.rs`, and all four bounds (`W_max`, `W_comp`, `AP_open`, `LB_Rauzy`)
+  are asserted for `M in {5, 8, 12, 15}` in `certify/certify_bench.rs` (exact `OPT` via
+  Held-Karp at `M = 5`, and certified directly by `LB_Rauzy == |M_0 Multi-Cut|` on all four).
 
 ### 9.2 Not in this repository yet
 

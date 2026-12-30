@@ -325,7 +325,7 @@ pub fn local_search_order(
 
         // 3. Orientation-preserving 3-opt block swap:
         //    [0..a] | [a..b] | [b..c] | [c..n]  ->  [0..a] | [b..c] | [a..b] | [c..n]
-        //    (Wait: only when n <= 1200; guided by nonzero overlap edge ord[a-1] -> ord[b] or ord[c-1] -> ord[a])
+        //    Run for n <= 1500, guided by nonzero overlap edges ord[a-1] -> ord[b] or ord[c-1] -> ord[a].
         if n >= 4 && n <= 1500 {
             let mut did_3opt = false;
             'outer3: for b in 1..n - 1 {
@@ -1041,9 +1041,9 @@ fn t_chain_open_cycles(
     // Merging u -> v gains ov(u, v).
     // Net saving over standalone min-ov opening = ov(u, v) - pen_a - pen_b.
     // Note: once a cycle is cut at its exit u, its entry is fixed at succ[u]!
-    // Wait: for a 2-chain (T_pair: ca -> cb), ca exits at u (entry succ[u]), cb enters at v (exit pred[v]).
-    // For a 3-chain (T_3chain: ca -> cb -> cc), cb MUST enter at v AND exit at pred[v] (no second cut of cb!).
-    // So in greedy k-chain merging, once cycle c is linked, its open chain has fixed head & tail!
+    // For a 2-chain (T_pair: ca -> cb), ca exits at u (entry succ[u]), cb enters at v (exit pred[v]).
+    // For a 3-chain (T_3chain: ca -> cb -> cc), cb must enter at v and exit at pred[v] (no second cut of cb).
+    // In greedy k-chain merging, once cycle c is linked, its open chain has a fixed head and tail.
     // Even better: maintain a heap of best (saving, ca, cb, u, v) for fresh cycles,
     // and dynamically chain endpoints!
     let mut heap: BinaryHeap<(i64, Reverse<usize>, Reverse<usize>, usize, usize)> = BinaryHeap::new();

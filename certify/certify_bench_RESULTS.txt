@@ -31,11 +31,11 @@ Every output is verified in O(L + |T|) time to contain every input string.
    7    31     31         44         44        31       31          1
    8    35     35         50         50        35       35          1
 
-  3b. U5(r) tandem-repeat flank trap (5 strings):
-    r   OPT  W_max  LB_Rauzy   Greedy  M0-Multi  BnB_OPT
-   10    92     92        82      157        92       92
-   20   162    162       152      297       162      162
-   50   372    372       362      717       372      372
+  3b. U5(r) tandem-repeat flank trap (5 strings, M0-Multi run with 0 local-search passes):
+    r   OPT  W_max  LB_Rauzy   Greedy   M0-Multi(0)  BnB_OPT
+   10    92     92        82      157            92       92
+   20   162    162       152      297           162      162
+   50   372    372       362      717           372      372
 
 4. COMPACT O(L) LINEAR-MEMORY SCALING (W_sam + LB_Rauzy + Aho-Corasick Greedy + Verify)
   instance              n_req      bytes   substrings     sam_st    W_sam  LB_Rauzy    Gr+rot    ratio

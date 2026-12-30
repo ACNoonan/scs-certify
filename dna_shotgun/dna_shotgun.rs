@@ -1,5 +1,5 @@
-//! Claim: on synthetic repeat-rich shotgun reads, the pipeline lands within about
-//! 1% of the lower bound W_max, in milliseconds, without an exact solver.
+//! Claim: on synthetic repeat-rich shotgun reads, the pipeline lands within 0.2% to
+//! 3.5% of the lower bound W_max, in milliseconds, without an exact solver.
 //!
 //! Each genome mixes random DNA with 2 to 5 tandem copies of one motif (35% of
 //! segments). Reads are evenly tiled. Every row is the mean over 5 seeds.

@@ -1,6 +1,6 @@
 //! Claim: the expanded `scs-certify` pipeline adds four verified capabilities:
 //!   1. `W_sam` computes a linear-memory O(L) forced-count lower bound (matching `W_max`
-//!      on most inputs while scaling to 10^6 bytes and >150M distinct substrings).
+//!      on 435 of 1,000 small random instances while scaling to 10^6 bytes and >180M distinct substrings).
 //!   2. `LB_Rauzy` runs in O(N alpha(n)) time and O(N) memory without enumerating substrings,
 //!      and strictly separates from `W_max`, `W_comp`, and `AP_open` on multi-scale periodic
 //!      staircases (`DualStair(M)`).
@@ -258,6 +258,8 @@ fn main() {
         verify_all_contained_linear(&mc.superstring, &req).unwrap();
         assert_eq!(rauzy.lb_rauzy, 6 * m);
         assert_eq!(res.w_max, 4 * m + 2);
+        assert_eq!(w_comp, 4 * m + 2);
+        assert_eq!(mc.ap_open_lb, 4 * m + 2);
         assert_eq!(mc.superstring.len(), 6 * m);
         if m == 5 {
             assert_eq!(solve_exact_dp(&req), 6 * m);
@@ -313,10 +315,10 @@ fn main() {
         );
     }
 
-    println!("\n  3b. U5(r) tandem-repeat flank trap (5 strings):");
+    println!("\n  3b. U5(r) tandem-repeat flank trap (5 strings, M0-Multi run with 0 local-search passes):");
     println!(
-        "  {:>3}  {:>4}  {:>5}  {:>8}  {:>7}  {:>8}  {:>7}",
-        "r", "OPT", "W_max", "LB_Rauzy", "Greedy", "M0-Multi", "BnB_OPT"
+        "  {:>3}  {:>4}  {:>5}  {:>8}  {:>7}  {:>12}  {:>7}",
+        "r", "OPT", "W_max", "LB_Rauzy", "Greedy", "M0-Multi(0)", "BnB_OPT"
     );
     for &r in &[10usize, 20, 50] {
         let req = u5_instance(r);
@@ -331,7 +333,7 @@ fn main() {
         assert_eq!(mc.superstring.len(), opt);
         assert!(bnb.proven_optimal && bnb.best_len == opt);
         println!(
-            "  {:>3}  {:>4}  {:>5}  {:>8}  {:>7}  {:>8}  {:>7}",
+            "  {:>3}  {:>4}  {:>5}  {:>8}  {:>7}  {:>12}  {:>7}",
             r, opt, res.w_max, rauzy.lb_rauzy, g.len(), mc.superstring.len(), bnb.best_len
         );
     }

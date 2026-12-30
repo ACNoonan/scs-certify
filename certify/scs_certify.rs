@@ -5,9 +5,11 @@
 //!   - Small/medium instances (`sum |s_i|^2 / 2 <= 2.5M` and `n_req <= 3500`):
 //!     `2-approx + trim + O(n) cyclic cut + Or-Opt`, plus fast `O(n^2)` `Greedy + Or-Opt` and
 //!     `W_comp` fallback when `|T| > W_max`.
-//!   - Huge/long instances (`--compact` or exceeding full-trie budget):
-//!     strictly `O(L)` linear-memory pipeline (`preprocess_linear` + `W_sam` + `solve_greedy_linear`
-//!     + `O(n)` cyclic cut, plus `Or-Opt` when `n_req <= 1500`).
+//!   - Large/long instances (`--compact`, `sum |s_i|(|s_i|+1)/2 > 2.5M`, or `n_req > 3500`):
+//!     linear-memory `O(L)` bounds and solver (`preprocess_linear` + `W_sam` + `LB_Rauzy`
+//!     + `solve_greedy_linear` + `O(n)` cyclic cut), plus `Or-Opt` (`O(n^2)`) when
+//!     `n_req <= 1500` and `M_0` Multi-Cut / `AP_open` (`O(n^2)`) when a gap remains and
+//!     `n_req <= 1000` (unless `--no-multicut` is passed).
 //!   - Optional `--exact`: zero-dependency exact-integer Carpaneto-Toth ATSP Branch-and-Bound
 //!     (`solve_exact_bnb`) when `|T| > lb` and `n_req <= 400`, tightening `lb` AND upgrading
 //!     `superstring` whenever a strictly shorter tour is found.
@@ -74,15 +76,29 @@ fn parse_input(raw: &str, is_fasta: bool) -> Vec<Vec<u8>> {
 fn json_escape(b: &[u8]) -> String {
     let mut s = String::with_capacity(b.len() + 2);
     s.push('"');
-    for &c in b {
-        match c {
-            b'"' => s.push_str("\\\""),
-            b'\\' => s.push_str("\\\\"),
-            b'\n' => s.push_str("\\n"),
-            b'\r' => s.push_str("\\r"),
-            b'\t' => s.push_str("\\t"),
-            0x20..=0x7e => s.push(c as char),
-            _ => s.push_str(&format!("\\u{:04x}", c)),
+    if let Ok(text) = std::str::from_utf8(b) {
+        for ch in text.chars() {
+            match ch {
+                '"' => s.push_str("\\\""),
+                '\\' => s.push_str("\\\\"),
+                '\n' => s.push_str("\\n"),
+                '\r' => s.push_str("\\r"),
+                '\t' => s.push_str("\\t"),
+                c if (c as u32) < 0x20 => s.push_str(&format!("\\u{:04x}", c as u32)),
+                c => s.push(c),
+            }
+        }
+    } else {
+        for &c in b {
+            match c {
+                b'"' => s.push_str("\\\""),
+                b'\\' => s.push_str("\\\\"),
+                b'\n' => s.push_str("\\n"),
+                b'\r' => s.push_str("\\r"),
+                b'\t' => s.push_str("\\t"),
+                0x20..=0x7e => s.push(c as char),
+                _ => s.push_str(&format!("\\u{:04x}", c)),
+            }
         }
     }
     s.push('"');
@@ -98,8 +114,9 @@ struct CertResult {
     n_req: usize,
     v_or_sam_size: usize,
     w: usize,
-    w_max: usize,
-    w_comp: usize,
+    w_max: Option<usize>,
+    w_comp: Option<usize>,
+    w_sam: Option<usize>,
     lb_rauzy: usize,
     ap_open_lb: usize,
     lb: usize,
@@ -155,8 +172,9 @@ fn certify_reads(
             n_req: 0,
             v_or_sam_size: 0,
             w: 0,
-            w_max: 0,
-            w_comp: 0,
+            w_max: Some(0),
+            w_comp: Some(0),
+            w_sam: None,
             lb_rauzy: 0,
             ap_open_lb: 0,
             lb: 0,
@@ -184,6 +202,7 @@ fn certify_reads(
         w,
         w_max,
         w_comp,
+        w_sam,
         mut lb_rauzy,
         mut lb,
         mut lb_source,
@@ -213,8 +232,9 @@ fn certify_reads(
             if req.len() <= 1500 { "linear_greedy+rot+oropt" } else { "linear_greedy+rot" },
             sam.n_states,
             sam.w_sam_1,
-            sam.w_sam,
-            sam.w_sam,
+            None,
+            None,
+            Some(sam.w_sam),
             lbr,
             init_lb,
             init_src,
@@ -245,13 +265,13 @@ fn certify_reads(
             }
         }
 
-        let wc = if best.len() > res.w_max {
-            compute_w_comp(&req)
+        let wc_opt = if best.len() > res.w_max {
+            Some(compute_w_comp(&req))
         } else {
-            res.w_max
+            None
         };
-        let mut best_lb = res.w_max.max(wc);
-        let mut src = if wc > res.w_max { "W_comp" } else { "W_max" };
+        let mut best_lb = res.w_max.max(wc_opt.unwrap_or(0));
+        let mut src = if wc_opt.unwrap_or(0) > res.w_max { "W_comp" } else { "W_max" };
         let mut lbr = 0usize;
         if best.len() > best_lb {
             lbr = compute_lb_rauzy(&req).lb_rauzy;
@@ -266,8 +286,9 @@ fn certify_reads(
             win,
             res.v_size,
             res.w_bound,
-            res.w_max,
-            wc,
+            Some(res.w_max),
+            wc_opt,
+            None,
             lbr,
             best_lb,
             src,
@@ -327,6 +348,7 @@ fn certify_reads(
         w,
         w_max,
         w_comp,
+        w_sam,
         lb_rauzy,
         ap_open_lb,
         lb,
@@ -353,6 +375,8 @@ fn self_test() {
     assert_eq!(c.lb, opt);
     assert_eq!(c_sam.superstring.len(), opt);
     assert_eq!(c_sam.lb, opt);
+    assert_eq!(c_sam.w_sam, Some(opt));
+    assert!(c_sam.w_max.is_none() && c_sam.w_comp.is_none());
     assert_eq!(solve_greedy_fast(&req), solve_greedy(&req, 0));
 
     // 3/2 local-search trap k=6 (2a=38, gr+oo=38, OPT=27):
@@ -382,7 +406,7 @@ fn self_test() {
         dual_reads.push(format!("{}0{}", "1".repeat(2 * m - j), "1".repeat(j)).into_bytes());
     }
     let c_dual = certify_reads(&dual_reads, true, true, false, false).expect("DualStair self-test failed");
-    assert_eq!(c_dual.w_max, 34);
+    assert_eq!(c_dual.w_max, Some(34));
     assert_eq!(c_dual.lb_rauzy, 48);
     assert_eq!(c_dual.lb, 48);
     assert_eq!(c_dual.superstring.len(), 48);
@@ -407,7 +431,7 @@ fn self_test() {
     assert!(verify_exact(&c.superstring[..c.superstring.len() - 1], &reads, c.w, c.lb, c.len_2a).is_err());
     eprintln!(
         "[scs-certify SELF-TEST PASS] full OPT={}, compact SAM LB={}, DualStair LB_Rauzy={} (> W_max={}), U5(20) compact={}, exact BnB trap=27 ({} nodes, {:.2}ms), negative controls rejected.",
-        opt, c_sam.lb, c_dual.lb_rauzy, c_dual.w_max, c_u5.superstring.len(), c_exact.bnb_nodes, c_exact.bnb_ms
+        opt, c_sam.lb, c_dual.lb_rauzy, c_dual.w_max.unwrap(), c_u5.superstring.len(), c_exact.bnb_nodes, c_exact.bnb_ms
     );
 }
 
@@ -474,25 +498,28 @@ fn main() {
         (len / g1, lb / g1, diff / g2, lb / g2, 100.0 * (diff as f64) / (lb as f64))
     };
 
+    let opt_json = |v: Option<usize>| v.map(|x| x.to_string()).unwrap_or_else(|| "null".into());
+    let opt_txt = |v: Option<usize>| v.map(|x| x.to_string()).unwrap_or_else(|| "n/a".into());
     if is_json {
         let req_json: Vec<String> = cert.req.iter().map(|s| json_escape(s)).collect();
         println!(
-            "{{\"mode\":\"{}\",\"n_raw\":{},\"n_req\":{},\"v_size\":{},\"w\":{},\"w_max\":{},\"w_comp\":{},\"lb_rauzy\":{},\"ap_open_lb\":{},\"lb\":{},\"lb_source\":\"{}\",\"length\":{},\"len_2a\":{},\"len_groo\":{},\"len_m0_multi\":{},\"winner\":\"{}\",\"bnb_nodes\":{},\"bnb_ms\":{:.3},\"certified_optimal\":{},\"exact_ratio\":\"{}/{}\",\"exact_gap\":\"{}/{}\",\"gap_pct\":{:.6},\"ms\":{:.3},\"superstring\":{},\"req\":[{}]}}",
+            "{{\"mode\":\"{}\",\"n_raw\":{},\"n_req\":{},\"v_size\":{},\"w\":{},\"w_max\":{},\"w_comp\":{},\"w_sam\":{},\"lb_rauzy\":{},\"ap_open_lb\":{},\"lb\":{},\"lb_source\":\"{}\",\"length\":{},\"len_2a\":{},\"len_groo\":{},\"len_m0_multi\":{},\"winner\":\"{}\",\"bnb_nodes\":{},\"bnb_ms\":{:.3},\"certified_optimal\":{},\"exact_ratio\":\"{}/{}\",\"exact_gap\":\"{}/{}\",\"gap_pct\":{:.6},\"ms\":{:.3},\"superstring\":{},\"req\":[{}]}}",
             cert.mode,
             cert.n_raw,
             cert.n_req,
             cert.v_or_sam_size,
             cert.w,
-            cert.w_max,
-            cert.w_comp,
+            opt_json(cert.w_max),
+            opt_json(cert.w_comp),
+            opt_json(cert.w_sam),
             cert.lb_rauzy,
             cert.ap_open_lb,
             cert.lb,
             cert.lb_source,
             cert.superstring.len(),
-            cert.len_2a.map(|x| x.to_string()).unwrap_or_else(|| "null".into()),
-            cert.len_groo.map(|x| x.to_string()).unwrap_or_else(|| "null".into()),
-            cert.len_m0_multi.map(|x| x.to_string()).unwrap_or_else(|| "null".into()),
+            opt_json(cert.len_2a),
+            opt_json(cert.len_groo),
+            opt_json(cert.len_m0_multi),
             cert.winner,
             cert.bnb_nodes,
             cert.bnb_ms,
@@ -528,8 +555,16 @@ fn main() {
             String::new()
         };
         eprintln!(
-            "lower_bound:  {} via {} (W={}, W_max={}, W_comp={}, LB_Rauzy={}, AP_open={}{})",
-            cert.lb, cert.lb_source, cert.w, cert.w_max, cert.w_comp, cert.lb_rauzy, cert.ap_open_lb, bnb_note
+            "lower_bound:  {} via {} (W={}, W_max={}, W_comp={}, W_sam={}, LB_Rauzy={}, AP_open={}{})",
+            cert.lb,
+            cert.lb_source,
+            cert.w,
+            opt_txt(cert.w_max),
+            opt_txt(cert.w_comp),
+            opt_txt(cert.w_sam),
+            cert.lb_rauzy,
+            cert.ap_open_lb,
+            bnb_note
         );
         eprintln!("instance:     n_raw={}, n_req={}, states={}, time={:.2} ms", cert.n_raw, cert.n_req, cert.v_or_sam_size, cert.ms);
         eprintln!("verified:     all {} raw input strings contained (O(L+|T|) AC check); exact integer bounds hold.", cert.n_raw);

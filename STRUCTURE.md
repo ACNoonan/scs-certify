@@ -26,7 +26,7 @@ src/                      the library (no dependencies)
 
 exact_dp/                 claim: every inequality holds against the exact optimum
 greedy_counterexample/    claim: Greedy exceeds 2x where this pipeline is provably optimal
-dna_shotgun/              claim: within about 1% of the lower bound on shotgun reads
+dna_shotgun/              claim: within 0.2% to 3.5% of W_max on synthetic shotgun reads
 fuzz/                     claim: adversarial search finds no violation
 cycle_cover/              claim: W >= cycle cover; W_max usually beats cycle cover + min overlap, not always
 certify/                  CLI binary (scs-certify) and certify_bench claim
@@ -34,10 +34,8 @@ certify/                  CLI binary (scs-certify) and certify_bench claim
   certify_bench.rs          claim: W_sam, LB_Rauzy, M_0 Multi-Cut, and exact BnB scaling and separation
   certify_bench_RESULTS.txt deterministic output, committed
   certify_bench_TIMINGS.txt wall-clock times from one machine, committed, expected to differ
-  <other claims>/
-    <claim>.rs              the program
-    <claim>_RESULTS.txt     its output, deterministic, committed
-    <claim>_TIMINGS.txt     wall-clock times from one machine, committed, expected to differ
+
+<other claims>/           same layout: <claim>.rs, <claim>_RESULTS.txt, <claim>_TIMINGS.txt
 
 tests/invariants.rs       cargo test (all bounds, solvers, verifiers, and negative controls)
 tests/witnesses.rs        instance families with closed forms (tightness, local-search trap)
