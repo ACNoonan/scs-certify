@@ -40,6 +40,7 @@ pub mod greedy;
 pub mod improve;
 pub mod instances;
 pub mod kmer;
+pub mod kmer_rc;
 pub mod linear;
 pub mod milp;
 pub mod multicut;

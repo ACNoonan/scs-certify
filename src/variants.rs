@@ -2635,6 +2635,54 @@ pub fn certify_rc(
     use_exact: bool,
 ) -> Result<RcCertResult, String> {
     let t0 = Instant::now();
+
+    // Stage 0: Fast O(n * k) 2-bit Bidirected De Bruijn + Bidirectional BiGreedy + exact 2-bit
+    // W_sam_RC fast path for equal-length ACGT k-mer sets (2 <= k <= 63).
+    // Returns immediately when 0.000% OPT or when n_canon > 400 (without --exact), avoiding
+    // O(L) Aho-Corasick & O(n^2) overlap overhead on large k-mer sets.
+    let mut kmer_seed: Option<(Vec<u8>, usize)> = None;
+    if let Some(mut krc) = crate::kmer_rc::solve_kmer_dbg_rc(raw_reads) {
+        let mut kmer_winner = "kmer_dbg_rc";
+        // If a gap remains and almost all input k-mers are canonically distinct (strand-consistent
+        // genome/gene sets like HTT with tandem repeats), check the exact O(n + B*k) unidirectional
+        // Euler tour `solve_kmer_dbg`: any unidirectional superstring is automatically a valid
+        // DNA-RC superstring and resolves tandem repeat loops optimally where greedy simplitigs lose.
+        if krc.superstring.len() > krc.w_sam_rc
+            && raw_reads.len() <= 60_000
+            && krc.n_canon.saturating_mul(100) >= raw_reads.len().saturating_mul(98)
+        {
+            if let Some(udbg) = solve_kmer_dbg(raw_reads) {
+                if udbg.superstring.len() < krc.superstring.len() {
+                    krc.superstring = udbg.superstring;
+                    kmer_winner = "euler_dbg_rc";
+                }
+            }
+        }
+        if krc.superstring.len() == krc.w_sam_rc || (krc.n_canon > 400 && !use_exact) {
+            if krc.w_sam_rc > krc.superstring.len() {
+                return Err(format!(
+                    "Invalid 2-bit RC bound: W_sam_RC ({}) > |W| ({})",
+                    krc.w_sam_rc,
+                    krc.superstring.len()
+                ));
+            }
+            return Ok(RcCertResult {
+                superstring: krc.superstring,
+                n_raw: raw_reads.len(),
+                n_req: krc.n_canon,
+                w_sam_rc: krc.w_sam_rc,
+                ap_rc_lb: None,
+                lb: krc.w_sam_rc,
+                lb_source: "W_sam_RC",
+                winner: kmer_winner,
+                bnb_nodes: 0,
+                bnb_ms: 0.0,
+                ms: t0.elapsed().as_secs_f64() * 1000.0,
+            });
+        }
+        kmer_seed = Some((krc.superstring, krc.w_sam_rc));
+    }
+
     let req = preprocess_rc(raw_reads)?;
     let n = req.len();
     if n == 0 {
@@ -2670,17 +2718,38 @@ pub fn certify_rc(
         });
     }
 
-    // Stage 1: O(L) W_sam_RC lower bound.
-    let w_sam_rc = compute_w_sam_rc(&req);
+    // Stage 1: O(L) W_sam_RC lower bound (reuse 2-bit W_sam_RC when available).
+    let w_sam_rc = if let Some((_, w2)) = &kmer_seed {
+        *w2
+    } else {
+        compute_w_sam_rc(&req)
+    };
     let mut lb = w_sam_rc;
     let mut lb_source: &'static str = "W_sam_RC";
 
-    // Stage 2: Fast RC heuristic (doubled-graph Greedy-RC + strand-aware local search for n <= 1500,
-    // or O(L) forward Euler/Greedy on very large n).
+    // Stage 2: Fast RC heuristic (start from 2-bit BiGreedy when available, polish with
+    // doubled-graph Greedy-RC + strand-aware local search for n <= 600).
     let mut best_w: Vec<u8>;
     let mut winner: &'static str;
 
-    if n <= 1500 {
+    if let Some((w_init, _)) = kmer_seed {
+        best_w = w_init;
+        winner = "kmer_dbg_rc";
+        if n <= 600 && best_w.len() > lb {
+            let (all_2n, ov2, adj) = build_doubled_overlaps(&req);
+            let gord = solve_greedy_rc(n, &all_2n, &adj);
+            let ls_ord = if rc_order_length(&all_2n, &ov2, &gord) > lb {
+                local_search_rc(n, &all_2n, &ov2, &gord, 15)
+            } else {
+                gord
+            };
+            let cand = assemble_rc_order(&all_2n, &ls_ord);
+            if cand.len() < best_w.len() {
+                best_w = cand;
+                winner = "greedy_rc+ls";
+            }
+        }
+    } else if n <= 1500 {
         let (all_2n, ov2, adj) = build_doubled_overlaps(&req);
         let gord = solve_greedy_rc(n, &all_2n, &adj);
         let ls_ord = if rc_order_length(&all_2n, &ov2, &gord) > lb && n <= 600 {

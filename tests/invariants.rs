@@ -815,3 +815,127 @@ fn sparse_milp_matches_exact_dp_across_open_cyclic_rc() {
         assert!(verify_all_contained_rc(res.superstring.as_ref().unwrap(), &s).is_ok());
     }
 }
+
+#[test]
+fn kmer_rc_fastpath_and_fmsi_mask_invariants() {
+    use scs2approx::kmer_rc::{format_masked_superstring, solve_kmer_dbg_rc, MaskMode};
+    use scs2approx::variants::{
+        compute_w_sam_rc, preprocess_rc, reverse_complement, solve_exact_dp_rc,
+        verify_all_contained_rc,
+    };
+    use std::collections::HashSet;
+
+    let decode_masked = |masked: &[u8], k: usize, is_rc: bool| -> HashSet<Vec<u8>> {
+        let mut set = HashSet::new();
+        // Trailing k - 1 chars must all be lowercase.
+        for &b in &masked[masked.len() - (k - 1)..] {
+            assert!(b.is_ascii_lowercase(), "trailing mask char must be lowercase");
+        }
+        let up: Vec<u8> = masked.iter().map(|b| b.to_ascii_uppercase()).collect();
+        for i in 0..=masked.len() - k {
+            if masked[i].is_ascii_uppercase() {
+                let km = up[i..i + k].to_vec();
+                let key = if is_rc {
+                    let rc = reverse_complement(&km).unwrap();
+                    if km <= rc { km } else { rc }
+                } else {
+                    km
+                };
+                set.insert(key);
+            }
+        }
+        set
+    };
+
+    // 1. 400 random DNA k-mer sets (k = 2..=8, including even-k palindromes) checked against
+    //    compute_w_sam_rc, exact RC DP, independent Aho-Corasick RC verify, and FMSI mask round-trip.
+    let mut rng = Rng::new(2051);
+    for _ in 0..400 {
+        let k = 2 + (rng.next_u64() as usize % 7); // 2..=8
+        let n = 2 + (rng.next_u64() as usize % 7); // 2..=8
+        let mut s = Vec::with_capacity(n);
+        for _ in 0..n {
+            let mut km = Vec::with_capacity(k);
+            for _ in 0..k {
+                km.push(b"ACGT"[(rng.next_u64() as usize) & 3]);
+            }
+            s.push(km);
+        }
+        let req = preprocess_rc(&s).unwrap();
+        let w_sam_ref = compute_w_sam_rc(&req);
+        let opt_rc = solve_exact_dp_rc(&s).unwrap();
+
+        let krc = solve_kmer_dbg_rc(&s).expect("solve_kmer_dbg_rc failed");
+        assert_eq!(krc.n_canon, req.len());
+        assert!(
+            krc.w_sam_rc >= w_sam_ref && krc.w_sam_rc <= opt_rc,
+            "2-bit W_sam_RC ({}) out of [ref={}, opt={}] on {:?}",
+            krc.w_sam_rc,
+            w_sam_ref,
+            opt_rc,
+            s
+        );
+        assert!(krc.superstring.len() >= opt_rc);
+        assert!(verify_all_contained_rc(&krc.superstring, &s).is_ok());
+
+        // Round-trip FMSI case-masked superstring (MinOnes and MaxOnes, RC mode).
+        let expected_rc: HashSet<Vec<u8>> = req
+            .iter()
+            .map(|km| {
+                let rc = reverse_complement(km).unwrap();
+                if *km <= rc { km.clone() } else { rc }
+            })
+            .collect();
+        let (m_min, ones_min) =
+            format_masked_superstring(&krc.superstring, &s, true, MaskMode::MinOnes).unwrap();
+        assert_eq!(ones_min, expected_rc.len());
+        assert_eq!(decode_masked(&m_min, k, true), expected_rc);
+
+        let (m_max, ones_max) =
+            format_masked_superstring(&krc.superstring, &s, true, MaskMode::MaxOnes).unwrap();
+        assert!(ones_max >= ones_min);
+        assert_eq!(decode_masked(&m_max, k, true), expected_rc);
+
+        // Negative control: flipping any uppercase char in MinOnes mask breaks exact set recovery.
+        if let Some(pos) = m_min.iter().position(|b| b.is_ascii_uppercase()) {
+            let mut corrupted = m_min.clone();
+            corrupted[pos] = corrupted[pos].to_ascii_lowercase();
+            assert_ne!(decode_masked(&corrupted, k, true), expected_rc);
+        }
+    }
+
+    // 2. Boundary k = 31 (u64 max), k = 32 (u128 min), k = 33, and k = 63 (u128 max) with palindromes.
+    let mut rng_b = Rng::new(2052);
+    for &k in &[31usize, 32, 33, 63] {
+        let mut g = Vec::with_capacity(k + 80);
+        for _ in 0..(k + 80) {
+            g.push(b"ACGT"[(rng_b.next_u64() as usize) & 3]);
+        }
+        let mut kmers: Vec<Vec<u8>> = (0..=80)
+            .map(|i| {
+                let km = g[i..i + k].to_vec();
+                if i % 2 == 0 { km } else { reverse_complement(&km).unwrap() }
+            })
+            .collect();
+        // Add an explicit even-k palindrome for k = 32.
+        if k == 32 {
+            let half = b"ACGTACGTACGTACGT";
+            let mut pal = half.to_vec();
+            pal.extend_from_slice(&reverse_complement(half).unwrap());
+            kmers.push(pal);
+        }
+        let krc = solve_kmer_dbg_rc(&kmers).expect("boundary kmer_dbg_rc failed");
+        let req = preprocess_rc(&kmers).unwrap();
+        assert_eq!(krc.w_sam_rc, compute_w_sam_rc(&req).max((k - 1) + req.len()));
+        assert!(verify_all_contained_rc(&krc.superstring, &kmers).is_ok());
+        // On a contiguous genome (k=31,33,63), 2-bit BiGreedy must recover exact OPT!
+        if k != 32 {
+            assert_eq!(krc.superstring.len(), g.len());
+            assert_eq!(krc.w_sam_rc, g.len());
+        }
+        let (masked, ones) =
+            format_masked_superstring(&krc.superstring, &kmers, true, MaskMode::MinOnes).unwrap();
+        assert_eq!(ones, req.len());
+        assert_eq!(masked.len(), krc.superstring.len());
+    }
+}

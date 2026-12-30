@@ -692,11 +692,34 @@ fn self_test() {
     assert!(verify_all_contained_rc(&cr.superstring[..cr.superstring.len() - 1], &rc_reads).is_err());
 
     // Negative controls
+    // Masked superstring (FMSI/kmercamel format) self-test + negative control.
+    let rc_kmers: Vec<Vec<u8>> = ["ACGTA", "CGTAC", "TGCAA"]
+        .iter()
+        .map(|s| s.as_bytes().to_vec())
+        .collect();
+    let krc = scs2approx::kmer_rc::solve_kmer_dbg_rc(&rc_kmers).expect("kmer_dbg_rc failed");
+    let (masked_min, ones_min) = scs2approx::kmer_rc::format_masked_superstring(
+        &krc.superstring,
+        &rc_kmers,
+        true,
+        scs2approx::kmer_rc::MaskMode::MinOnes,
+    )
+    .expect("masked min-one failed");
+    assert_eq!(ones_min, krc.n_canon);
+    assert_eq!(masked_min.len(), krc.superstring.len());
+    // Negative control: truncating 1 byte must fail masked verification.
+    assert!(scs2approx::kmer_rc::format_masked_superstring(
+        &krc.superstring[..krc.superstring.len() - 1],
+        &rc_kmers,
+        true,
+        scs2approx::kmer_rc::MaskMode::MinOnes,
+    )
+    .is_err());
     assert!(verify_exact(&c.superstring, &reads, c.w, c.lb + 1, c.len_2a).is_err());
     assert!(verify_exact(&c.superstring[..c.superstring.len() - 1], &reads, c.w, c.lb, c.len_2a).is_err());
     eprintln!(
-        "[scs-certify SELF-TEST PASS] full OPT={}, compact SAM LB={}, DualStair LB_Rauzy={} (> W_max={}), U5(20) compact={}, exact BnB trap=27 ({} nodes, {:.2}ms), Cyclic=8, DNA-RC=12, FASTQ/k-mer OK, negative controls rejected.",
-        opt, c_sam.lb, c_dual.lb_rauzy, dual_w_max, c_u5.superstring.len(), c_exact.bnb_nodes, c_exact.bnb_ms
+        "[scs-certify SELF-TEST PASS] full OPT={}, compact SAM LB={}, DualStair LB_Rauzy={} (> W_max={}), U5(20) compact={}, exact BnB trap=27 ({} nodes, {:.2}ms), Cyclic=8, DNA-RC=12, Masked-RC={}/{}, FASTQ/k-mer OK, negative controls rejected.",
+        opt, c_sam.lb, c_dual.lb_rauzy, dual_w_max, c_u5.superstring.len(), c_exact.bnb_nodes, c_exact.bnb_ms, krc.superstring.len(), krc.w_sam_rc
     );
 }
 
@@ -726,6 +749,8 @@ fn main() {
     let mut input_path: Option<String> = None;
     let mut out_path: Option<String> = None;
     let mut out_fasta_path: Option<String> = None;
+    let mut out_masked_path: Option<String> = None;
+    let mut mask_mode = scs2approx::kmer_rc::MaskMode::MinOnes;
 
     let mut idx = 0usize;
     while idx < args.len() {
@@ -777,8 +802,31 @@ fn main() {
                 }
                 out_fasta_path = Some(args[idx].clone());
             }
+            "--out-masked" => {
+                idx += 1;
+                if idx >= args.len() {
+                    eprintln!("Missing path after --out-masked");
+                    process::exit(2);
+                }
+                out_masked_path = Some(args[idx].clone());
+            }
+            "--mask-mode" => {
+                idx += 1;
+                if idx >= args.len() {
+                    eprintln!("Missing mode (min|max) after --mask-mode");
+                    process::exit(2);
+                }
+                mask_mode = match args[idx].as_str() {
+                    "min" | "min-one" | "min-ones" => scs2approx::kmer_rc::MaskMode::MinOnes,
+                    "max" | "max-one" | "max-ones" => scs2approx::kmer_rc::MaskMode::MaxOnes,
+                    other => {
+                        eprintln!("Invalid --mask-mode '{}' (expected 'min' or 'max')", other);
+                        process::exit(2);
+                    }
+                };
+            }
             "-h" | "--help" => {
-                eprintln!("Usage: scs-certify [--cyclic|--rc] [--exact] [--compact] [--fasta|--fastq] [--kmers <k>] [--acgt] [--json] [--out <file>] [--out-fasta <file>] [--no-greedy] [--no-multicut] [--self-test] [file]");
+                eprintln!("Usage: scs-certify [--cyclic|--rc] [--exact] [--compact] [--fasta|--fastq] [--kmers <k>] [--acgt] [--json] [--out <file>] [--out-fasta <file>] [--out-masked <file>] [--mask-mode min|max] [--no-greedy] [--no-multicut] [--self-test] [file]");
                 return;
             }
             _ if a.starts_with('-') => {
@@ -919,6 +967,33 @@ fn main() {
                 process::exit(1);
             });
         }
+        if let Some(ref p) = out_masked_path {
+            let (masked, ones) = scs2approx::kmer_rc::format_masked_superstring(
+                &cert.superstring,
+                &reads,
+                true,
+                mask_mode,
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("Failed to format masked superstring: {}", e);
+                process::exit(1);
+            });
+            let mtag = match mask_mode {
+                scs2approx::kmer_rc::MaskMode::MinOnes => "min-one",
+                scs2approx::kmer_rc::MaskMode::MaxOnes => "max-one",
+            };
+            let hdr = format!(
+                "scs-certify variant=dna_rc mask={} ones={} length={} lb={} lb_source={} gap={:.4}%",
+                mtag, ones, cert.superstring.len(), cert.lb, cert.lb_source, gap_pct
+            );
+            let mut body = format!(">{}\n", hdr).into_bytes();
+            body.extend_from_slice(&masked);
+            body.push(b'\n');
+            fs::write(p, body).unwrap_or_else(|e| {
+                eprintln!("Failed to write {}: {}", p, e);
+                process::exit(1);
+            });
+        }
         let opt_json = |v: Option<usize>| v.map(|x| x.to_string()).unwrap_or_else(|| "null".into());
         let opt_txt = |v: Option<usize>| v.map(|x| x.to_string()).unwrap_or_else(|| "n/a".into());
         if is_json {
@@ -930,7 +1005,7 @@ fn main() {
                 json_escape(&cert.superstring)
             );
         } else {
-            if out_path.is_none() && out_fasta_path.is_none() {
+            if out_path.is_none() && out_fasta_path.is_none() && out_masked_path.is_none() {
                 println!("{}", String::from_utf8_lossy(&cert.superstring));
             }
             let status = if cert.superstring.len() == cert.lb {
@@ -990,6 +1065,33 @@ fn main() {
             process::exit(1);
         });
     }
+    if let Some(ref p) = out_masked_path {
+        let (masked, ones) = scs2approx::kmer_rc::format_masked_superstring(
+            &cert.superstring,
+            &reads,
+            false,
+            mask_mode,
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("Failed to format masked superstring: {}", e);
+            process::exit(1);
+        });
+        let mtag = match mask_mode {
+            scs2approx::kmer_rc::MaskMode::MinOnes => "min-one",
+            scs2approx::kmer_rc::MaskMode::MaxOnes => "max-one",
+        };
+        let hdr = format!(
+            "scs-certify variant=unidir mask={} ones={} length={} lb={} lb_source={} gap={:.4}%",
+            mtag, ones, cert.superstring.len(), cert.lb, cert.lb_source, gap_pct
+        );
+        let mut body = format!(">{}\n", hdr).into_bytes();
+        body.extend_from_slice(&masked);
+        body.push(b'\n');
+        fs::write(p, body).unwrap_or_else(|e| {
+            eprintln!("Failed to write {}: {}", p, e);
+            process::exit(1);
+        });
+    }
 
     let opt_json = |v: Option<usize>| v.map(|x| x.to_string()).unwrap_or_else(|| "null".into());
     let opt_txt = |v: Option<usize>| v.map(|x| x.to_string()).unwrap_or_else(|| "n/a".into());
@@ -1027,7 +1129,7 @@ fn main() {
             req_json.join(","),
         );
     } else {
-        if out_path.is_none() && out_fasta_path.is_none() {
+        if out_path.is_none() && out_fasta_path.is_none() && out_masked_path.is_none() {
             println!("{}", String::from_utf8_lossy(&cert.superstring));
         }
         let status = if cert.superstring.len() == cert.lb {
