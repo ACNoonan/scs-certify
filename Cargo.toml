@@ -9,6 +9,7 @@ repository = "https://github.com/ACNoonan/scs-2approx"
 homepage = "https://github.com/ACNoonan/scs-2approx"
 keywords = ["superstring", "scs", "algorithms", "suffix-array", "branch-and-bound"]
 categories = ["algorithms", "command-line-utilities"]
+default-run = "scs-certify"
 
 [lib]
 name = "scs2approx"

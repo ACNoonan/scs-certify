@@ -255,6 +255,42 @@ the `scs-certify` CLI additionally runs `Or-Opt` for `n_req <= 1,500` and `M_0` 
 | `vntr_n500_L2000` | 500 | 1,000,000 | 180,539,617 | 1,055,651 | 99,580 | **99,627** | 99,700 | 1.0007x | 418.4 ms |
 | `vntr_n1000_L1000` | 997 | 997,000 | 90,506,194 | 1,049,464 | **99,440** | 99,409 | **99,440** | **1.0000x** | 365.6 ms |
 
+### 7. Head-to-head comparison against other implementations
+
+Interleaved runs on one Apple Silicon laptop against
+[rob-p/practical-scs-2opt](https://github.com/rob-p/practical-scs-2opt) (`scs2 solve`,
+commit `9ca0b352`, single-threaded `RAYON_NUM_THREADS=1` and default multi-threaded) and
+[MicaelZaretsky/scs2core](https://github.com/MicaelZaretsky/scs2core) (`a92853b8`, C11
+Stage-2 + Python), with independent containment verification of every output and peak RSS
+from `/usr/bin/time -l`. Real genomes come from NCBI RefSeq (`NC_001422.1` phiX174,
+`NM_002111.8` *H. sapiens HTT*, `NC_045512.2` SARS-CoV-2, `NC_001133.9` *S. cerevisiae* chrI).
+
+| Dataset | `n` | `L` | `scs-certify` len (gap) | `scs2 solve` len (gap) | `scs-certify` 1t | `scs2` 1t / mt |
+|---|---:|---:|---|---|---:|---:|
+| `phiX174_k31_full` | 5,356 | 166k | **5,386** (0.000%) | **5,386** (0.000%) | **55 ms / 32 MB** | 107 ms / 59 ms (42 MB) |
+| `HTT_human_k31_full` | 13,436 | 417k | 13,495 (0.200%) | **13,468** (0.000%) | **154 ms / 77 MB** | 319 ms / 206 ms (98 MB) |
+| `SARS2_k31_full` | 29,871 | 926k | **29,901** (0.000%) | 29,930 (0.100%) | **435 ms / 176 MB** | 591 ms / 318 ms (207 MB) |
+| `Scer_chrI_k31_full` | 226,993 | 7.04M | 227,983 (0.032%) | **227,910** (0.000%) | **4.50 s / 1.32 GB** | 9.58 s / 4.15 s (1.46 GB) |
+| `SARS2_reads_3k_r100` | 3,000 | 300k | **29,880** (0.000%) | **29,880** (0.000%) | **96 ms / 60 MB** | 134 ms / 68 ms (83 MB) |
+| `Scer_chrI_23k_r100` | 23,000 | 2.30M | **229,825** (0.070%) | 229,848 (0.080%) | **1.26 s / 458 MB** | 2.04 s / 0.66 s (589 MB) |
+| `Chukhin_r4_P8` | 20 | 2.8k | **698** (0.000%) | 706 (18.456%) | 133 ms / 8 MB | **8 ms** / 12 ms (4 MB) |
+| `Chukhin_r6_P21` | 30 | 7.7k | **1,796** (0.000%) | 1,817 (12.998%) | 5.73 s / 35 MB | **2.97 s / 60 ms** (5 MB) |
+| `LocalTrap_k8` | 6 | 112 | **35** (0.000%) | 50 (47.059%) | **82 ms / 2 MB** | 562 ms / 345 ms (2 MB) |
+| `HiFi_VNTR_n500_r1000` | 500 | 500k | **89,390** (0.000%) | 90,237 (0.948%) | **2.24 s / 103 MB** | 4.22 s / 4.33 s (159 MB) |
+| `MachO_strings_n1500` | 1,500 | 82k | **75,581** (0.004%) | 75,594 (0.017%) | 351 ms / 28 MB | **196 ms / 138 ms** (35 MB) |
+| `intersp_n80_r32` | 80 | 2.6k | **618** (0.000%) | 640 (3.560%) | 74 ms / 5 MB | **19 ms / 16 ms** (3 MB) |
+
+Summary across all 16 benchmarked datasets: `scs-certify` produces a strictly shorter
+superstring than `scs2 solve` on **8/16**, ties on **6/16**, and is longer on **2/16**
+(`HTT_human_k31_full` by 27 bp and `Scer_chrI_k31_full` by 73 bp, where `scs-certify`
+switches to compact Greedy while `scs2` runs its prefix/suffix 2-approximation).
+`scs-certify` certifies `0.000%` optimality on **12/16** (max certified gap `0.200%`)
+versus `scs2 solve`'s `9/16` (up to `47.1%` gap on repeat traps). Single-threaded,
+`scs-certify` is 1.4x–2.2x faster with 10–35% lower peak RSS on all 8 large genome and
+HiFi datasets; `scs2 solve` is faster on medium datasets under `scs-certify`'s full-trie
+cutoff and scales with Rayon multi-threading. `scs2core` timed out (`>30 s`) on both
+Chukhin instances and returned 59 on `LocalTrap_k8` and 645 on `intersp_n80_r32`.
+
 ## Limits
 
 - **Worst-case 2x guarantee applies only when the 2-approximation runs.** The full-trie

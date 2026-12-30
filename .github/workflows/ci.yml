@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run test suite (debug and release)
+        run: |
+          cargo test
+          cargo test --release
+      - name: Run scs-certify self-test and CLI smoke test
+        run: |
+          cargo run --release --bin scs-certify -- --self-test
+          printf "GATTACA\nTACAGA\nAGATT\n" | cargo run --release --bin scs-certify -- --out /tmp/scs_out.txt
+          test "$(cat /tmp/scs_out.txt)" = "AGATTACAGA"

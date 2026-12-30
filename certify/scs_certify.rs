@@ -444,8 +444,11 @@ fn main() {
     let mut force_compact = false;
     let mut use_exact = false;
     let mut input_path: Option<String> = None;
+    let mut out_path: Option<String> = None;
 
-    for a in &args {
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let a = &args[idx];
         match a.as_str() {
             "--self-test" => {
                 self_test();
@@ -457,8 +460,16 @@ fn main() {
             "--no-multicut" => run_multicut = false,
             "--compact" => force_compact = true,
             "--exact" => use_exact = true,
+            "-o" | "--out" => {
+                idx += 1;
+                if idx >= args.len() {
+                    eprintln!("Missing path after {}", a);
+                    process::exit(2);
+                }
+                out_path = Some(args[idx].clone());
+            }
             "-h" | "--help" => {
-                eprintln!("Usage: scs-certify [--exact] [--compact] [--fasta] [--json] [--no-greedy] [--no-multicut] [--self-test] [file]");
+                eprintln!("Usage: scs-certify [--exact] [--compact] [--fasta] [--json] [--out <file>] [--no-greedy] [--no-multicut] [--self-test] [file]");
                 return;
             }
             _ if a.starts_with('-') => {
@@ -467,6 +478,7 @@ fn main() {
             }
             _ => input_path = Some(a.clone()),
         }
+        idx += 1;
     }
 
     let raw = match input_path {
@@ -497,6 +509,13 @@ fn main() {
         let g2 = gcd_u128(diff, lb);
         (len / g1, lb / g1, diff / g2, lb / g2, 100.0 * (diff as f64) / (lb as f64))
     };
+
+    if let Some(ref p) = out_path {
+        fs::write(p, &cert.superstring).unwrap_or_else(|e| {
+            eprintln!("Failed to write {}: {}", p, e);
+            process::exit(1);
+        });
+    }
 
     let opt_json = |v: Option<usize>| v.map(|x| x.to_string()).unwrap_or_else(|| "null".into());
     let opt_txt = |v: Option<usize>| v.map(|x| x.to_string()).unwrap_or_else(|| "n/a".into());
@@ -534,7 +553,9 @@ fn main() {
             req_json.join(","),
         );
     } else {
-        println!("{}", String::from_utf8_lossy(&cert.superstring));
+        if out_path.is_none() {
+            println!("{}", String::from_utf8_lossy(&cert.superstring));
+        }
         let status = if cert.superstring.len() == cert.lb {
             "CERTIFIED OPTIMAL (0% gap)".to_string()
         } else {
