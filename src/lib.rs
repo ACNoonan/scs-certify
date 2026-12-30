@@ -36,6 +36,7 @@ pub mod exact;
 pub mod greedy;
 pub mod improve;
 pub mod instances;
+pub mod kmer;
 pub mod linear;
 pub mod multicut;
 pub mod rauzy;

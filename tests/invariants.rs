@@ -578,3 +578,66 @@ fn sam_period_rule_matches_exact_vocab_and_dp() {
         period_fired
     );
 }
+
+#[test]
+fn kmer_dbg_matches_sam_and_dp_invariants() {
+    use scs2approx::kmer::{solve_kmer_dbg, verify_kmer_contained_2bit};
+    use scs2approx::linear::{preprocess_linear, verify_all_contained_linear};
+    use scs2approx::sam::build_sam_model;
+
+    let mut rng = Rng::new(2031);
+    let dna = b"ACGT";
+    // 1. Differential test across 500 random equal-length DNA k-mer sets (k = 2..10):
+    //    W_sam_1 and W_sam must match build_sam_model bit-for-bit and stay <= exact DP OPT.
+    for case in 0..500 {
+        let k = 2 + (case % 9);
+        let n_raw = 2 + rng.gen_range(8);
+        let mut s = Vec::with_capacity(n_raw);
+        // Half from a random genome (high overlap), half independent random k-mers
+        if case % 2 == 0 {
+            let glen = k + 2 + rng.gen_range(20);
+            let genome: Vec<u8> = (0..glen).map(|_| dna[rng.gen_range(4)]).collect();
+            for _ in 0..n_raw {
+                let p = rng.gen_range(glen - k + 1);
+                s.push(genome[p..p + k].to_vec());
+            }
+        } else {
+            for _ in 0..n_raw {
+                s.push((0..k).map(|_| dna[rng.gen_range(4)]).collect());
+            }
+        }
+        let req = preprocess_linear(&s);
+        if req.len() < 2 {
+            continue;
+        }
+        let sam = build_sam_model(&req);
+        let dbg = solve_kmer_dbg(&req).expect("ACGT k-mer set should trigger kmer DBG fast path");
+        assert_eq!(dbg.w_sam_1, sam.bounds.w_sam_1, "w_sam_1 mismatch on {:?}", req);
+        assert_eq!(dbg.w_sam, sam.bounds.w_sam, "w_sam mismatch on {:?}", req);
+        assert!(dbg.superstring.len() >= dbg.w_sam);
+        assert!(verify_all_contained_linear(&dbg.superstring, &s).is_ok());
+        assert!(verify_kmer_contained_2bit(&dbg.superstring, &s).unwrap().is_ok());
+        if req.len() <= 10 {
+            let opt = solve_exact_dp(&req);
+            assert!(dbg.w_sam <= opt);
+            assert!(dbg.superstring.len() >= opt);
+        }
+    }
+
+    // 2. Boundary k values: k = 31, 32 (u64), k = 33, 63, 64 (u128).
+    for &k in &[31usize, 32, 33, 63, 64] {
+        let glen = k + 40;
+        let genome: Vec<u8> = (0..glen).map(|_| dna[rng.gen_range(4)]).collect();
+        let kms: Vec<Vec<u8>> = genome.windows(k).map(|w| w.to_vec()).collect();
+        let req = preprocess_linear(&kms);
+        let sam = build_sam_model(&req);
+        let dbg = solve_kmer_dbg(&req).expect("boundary k should run kmer DBG");
+        assert_eq!(dbg.w_sam_1, sam.bounds.w_sam_1);
+        assert_eq!(dbg.w_sam, sam.bounds.w_sam);
+        assert_eq!(dbg.superstring.len(), dbg.w_sam);
+        assert!(verify_all_contained_linear(&dbg.superstring, &kms).is_ok());
+        // Negative control: truncating 1 byte must be caught
+        let trunc = &dbg.superstring[..dbg.superstring.len() - 1];
+        assert!(verify_all_contained_linear(trunc, &kms).is_err());
+    }
+}

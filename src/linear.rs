@@ -310,14 +310,29 @@ pub fn verify_all_contained_linear(superstring: &[u8], raw_reads: &[Vec<u8>]) ->
     if raw_reads.is_empty() {
         return Ok(());
     }
-    let mut unique: Vec<Vec<u8>> = raw_reads.iter().filter(|s| !s.is_empty()).cloned().collect();
-    if unique.is_empty() {
+    // Zero-allocation rolling 2-bit fast path for equal-length ACGT k-mers (1 <= k <= 64).
+    if let Some(res) = crate::kmer::verify_kmer_contained_2bit(superstring, raw_reads) {
+        return res;
+    }
+    // Zero-clone equal-length fast path for general alphabets (e.g. equal-length reads/k-mers).
+    let mut first_len = 0usize;
+    let mut all_equal = true;
+    for r in raw_reads {
+        if r.is_empty() {
+            continue;
+        }
+        if first_len == 0 {
+            first_len = r.len();
+        } else if r.len() != first_len {
+            all_equal = false;
+            break;
+        }
+    }
+    if first_len == 0 {
         return Ok(());
     }
-    // Equal-length fast path: check every raw read directly against the exact set of
-    // length-k windows of `superstring` (O(|superstring| + L) time, O(|superstring|) memory).
-    let k = unique[0].len();
-    if unique.iter().all(|s| s.len() == k) {
+    if all_equal {
+        let k = first_len;
         if superstring.len() < k {
             for (idx, r) in raw_reads.iter().enumerate() {
                 if !r.is_empty() {
@@ -338,6 +353,7 @@ pub fn verify_all_contained_linear(superstring: &[u8], raw_reads: &[Vec<u8>]) ->
         }
         return Ok(());
     }
+    let mut unique: Vec<Vec<u8>> = raw_reads.iter().filter(|s| !s.is_empty()).cloned().collect();
     unique.sort();
     unique.dedup();
     let ac = AcTrie::build(&unique);

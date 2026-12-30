@@ -29,6 +29,7 @@ use scs2approx::greedy::{solve_greedy, solve_greedy_fast};
 use scs2approx::improve::{
     best_cyclic_rotation, improve_or_opt, improve_or_opt_preprocessed, merge_order, trim_superstring,
 };
+use scs2approx::kmer::solve_kmer_dbg;
 use scs2approx::linear::{preprocess_linear, solve_greedy_linear, verify_all_contained_linear};
 use scs2approx::multicut::solve_m0_multicut_preprocessed;
 use scs2approx::rauzy::compute_lb_rauzy;
@@ -285,6 +286,40 @@ fn certify_reads(
     let mut best_s: Vec<u8>;
 
     if run_greedy || !allow_full_trie {
+        // Stage 0: Ultra-fast 2-bit packed De Bruijn + contracted G_c fast path for
+        // equal-length ACGT k-mer sets (2 <= k <= 64). Returns immediately whenever
+        // |superstring| == W_sam (0.000% certified optimal) without building a SAM!
+        let mut dbg_best: Option<Vec<u8>> = None;
+        if let Some(dbg) = solve_kmer_dbg(&req) {
+            if dbg.superstring.len() == dbg.w_sam {
+                verify_exact(&dbg.superstring, raw_reads, dbg.w_sam_1, dbg.w_sam, None)?;
+                return Ok(CertResult {
+                    superstring: dbg.superstring,
+                    mode: "kmer_dbg_fast_path",
+                    winner: "euler_dbg",
+                    lb_source: "W_sam",
+                    n_raw: raw_reads.len(),
+                    n_req: req.len(),
+                    v_or_sam_size: dbg.n_nodes,
+                    w: dbg.w_sam_1,
+                    w_max: None,
+                    w_comp: None,
+                    w_sam: Some(dbg.w_sam),
+                    lb_rauzy: 0,
+                    ap_open_lb: 0,
+                    lb: dbg.w_sam,
+                    len_2a: None,
+                    len_groo: None,
+                    len_m0_multi: None,
+                    bnb_nodes: 0,
+                    bnb_ms: 0.0,
+                    ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    req,
+                });
+            }
+            dbg_best = Some(dbg.superstring);
+        }
+
         // Stage 1: Compact-first O(L) fast path — build SAM once, compute W_sam and extract
         // the O(L) balanced-SAM Eulerian tour directly on G(m_0) without building an extra
         // Aho-Corasick trie. Returns immediately whenever |T| == W_sam (0.000% optimal).
@@ -301,6 +336,12 @@ fn certify_reads(
         best_s = euler.superstring;
         let mut best_ord = euler.order;
         winner = "euler_sam";
+        if let Some(ds) = dbg_best {
+            if ds.len() < best_s.len() {
+                best_s = ds;
+                winner = "euler_dbg";
+            }
+        }
 
         // Stage 1b: If a gap remains, apply the exact OpenAI Section 2 period rule in place
         // on the already-built O(L) SAM, yielding exact W and W_max without O(L^2) memory.

@@ -1,14 +1,15 @@
-//! Linear-memory O(L) Generalized Suffix Automaton lower bound `W_sam <= W_max <= OPT`.
+//! Linear-memory O(L) Generalized Suffix Automaton lower bounds (`W_sam`, exact full-period
+//! `W_max`) and balanced-graph Eulerian superstring solver (`solve_euler`).
 //!
-//! Where `Vocab` stores every distinct substring (O(sum |s_i|^2) memory), a trie-BFS
-//! Generalized Suffix Automaton has at most 2*L states (L = sum |s_i|). Each state `v`
+//! Where `Vocab` stores every distinct substring (`O(sum |s_i|^2)` memory), a trie-BFS
+//! Generalized Suffix Automaton has at most `2*L` states (`L = sum |s_i|`). Each state `v`
 //! represents an equivalence class of substrings of lengths in `[len[link[v]] + 1, len[v]]`.
 //!
-//! Defining `m_sam(v) = max(is_req(v), sum_{link(p)=v} m_sam(p), sum_a m_sam(next(v,a)))`
-//! in decreasing order of `len[v]`, induction gives `m_sam(v) <= N_T(w)` for every string `w`
-//! in state `v` and every common superstring `T`. Summing `m_sam(v)` over all lengths
-//! `[min_len(v), max_len(v)]` via a difference array gives `W_sam = max_l ((l - 1) + S(l)) <= OPT`
-//! in O(L) time and O(L) memory.
+//! For alphabets of size `<= 4` (DNA, binary, ternary), transitions are stored in a flat
+//! zero-allocation `Vec<[u32; 4]>` table (`O(1)` lookup and clone, eliminating millions of
+//! per-state heap allocations). `apply_period_rule` computes exact full-vocabulary OpenAI
+//! Section 2 forced counts (`W` and `W_max`) in `O(L)` memory directly on the SAM, using
+//! Shift-Lemma source filtering and zero-dependency `std::thread::scope` parallelism.
 
 use std::collections::VecDeque;
 
@@ -26,12 +27,86 @@ pub struct SamBounds {
     pub w_sam: usize,
 }
 
+#[derive(Clone, Copy)]
+struct SamMeta {
+    len: u32,
+    link: i32,
+    is_req: bool,
+}
+
+enum SamEdges {
+    /// Zero-allocation inline transition table for alphabets of size <= 4 (DNA, binary, ternary).
+    Small4 {
+        next: Vec<[u32; 4]>,
+        c2i: [u8; 256],
+    },
+    /// General byte-alphabet transition lists.
+    General(Vec<Vec<(u8, u32)>>),
+}
+
+impl SamEdges {
+    #[inline]
+    fn get(&self, v: usize, ch: u8) -> Option<u32> {
+        match self {
+            SamEdges::Small4 { next, c2i } => {
+                let ci = c2i[ch as usize];
+                if ci < 4 {
+                    let dst = next[v][ci as usize];
+                    if dst != NONE_U32 {
+                        return Some(dst);
+                    }
+                }
+                None
+            }
+            SamEdges::General(adj) => {
+                for &(c, dst) in &adj[v] {
+                    if c == ch {
+                        return Some(dst);
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    #[inline]
+    fn sum_children(&self, v: usize, m_sam: &[u64]) -> u64 {
+        match self {
+            SamEdges::Small4 { next, .. } => {
+                let row = next[v];
+                let mut s = 0u64;
+                if row[0] != NONE_U32 {
+                    s += m_sam[row[0] as usize];
+                }
+                if row[1] != NONE_U32 {
+                    s += m_sam[row[1] as usize];
+                }
+                if row[2] != NONE_U32 {
+                    s += m_sam[row[2] as usize];
+                }
+                if row[3] != NONE_U32 {
+                    s += m_sam[row[3] as usize];
+                }
+                s
+            }
+            SamEdges::General(adj) => {
+                let mut s = 0u64;
+                for &(_, dst) in &adj[v] {
+                    s += m_sam[dst as usize];
+                }
+                s
+            }
+        }
+    }
+}
+
 /// Prepared Generalized Suffix Automaton with exact `m_sam` counts and prefix-parent pointers,
-/// enabling both `O(L)` `W_sam` lower-bound certification and on-demand `O(L)` balanced-graph
-/// Eulerian superstring extraction without rebuilding the automaton.
+/// enabling `O(L)` `W_sam` certification, in-place exact `O(L)` period-rule `W_max`
+/// strengthening, and `O(L)` balanced-graph Eulerian superstring extraction.
 pub struct SamModel {
     pub bounds: SamBounds,
-    states: Vec<SamState>,
+    meta: Vec<SamMeta>,
+    edges: SamEdges,
     m_sam: Vec<u64>,
     left_sum: Vec<u64>,
     right_sum: Vec<u64>,
@@ -39,7 +114,7 @@ pub struct SamModel {
     req_id: Vec<u32>,
 }
 
-/// Result of extracting the balanced-SAM Eulerian superstring (`solve_euler_sam`).
+/// Result of extracting the balanced-SAM Eulerian superstring (`solve_euler`).
 pub struct SamEulerResult {
     pub superstring: Vec<u8>,
     pub order: Vec<Vec<u8>>,
@@ -47,88 +122,154 @@ pub struct SamEulerResult {
     pub total_up_edges: usize,
 }
 
-#[derive(Clone)]
-struct SamState {
-    len: u32,
-    link: i32,
-    is_req: bool,
-    // Small sorted/linear Vec of (byte, target_state). Average out-degree < 1.5.
-    next: Vec<(u8, u32)>,
-}
-
-impl SamState {
-    #[inline]
-    fn get(&self, ch: u8) -> Option<u32> {
-        for &(c, dst) in &self.next {
-            if c == ch {
-                return Some(dst);
-            }
-        }
-        None
-    }
-
-    #[inline]
-    fn set(&mut self, ch: u8, dst: u32) {
-        for entry in &mut self.next {
-            if entry.0 == ch {
-                entry.1 = dst;
-                return;
-            }
-        }
-        self.next.push((ch, dst));
-    }
-}
-
-fn sam_extend(states: &mut Vec<SamState>, p_in: u32, ch: u8) -> u32 {
-    if let Some(q) = states[p_in as usize].get(ch) {
-        if states[q as usize].len == states[p_in as usize].len + 1 {
+#[inline]
+fn sam_extend_small4(
+    meta: &mut Vec<SamMeta>,
+    next: &mut Vec<[u32; 4]>,
+    p_in: u32,
+    ci: usize,
+) -> u32 {
+    let q = next[p_in as usize][ci];
+    if q != NONE_U32 {
+        if meta[q as usize].len == meta[p_in as usize].len + 1 {
             return q;
         }
-        let clone_id = states.len() as u32;
-        let mut cloned = states[q as usize].clone();
-        cloned.len = states[p_in as usize].len + 1;
-        cloned.is_req = false;
-        states.push(cloned);
+        let clone_id = meta.len() as u32;
+        meta.push(SamMeta {
+            len: meta[p_in as usize].len + 1,
+            link: meta[q as usize].link,
+            is_req: false,
+        });
+        next.push(next[q as usize]);
         let mut p = p_in as i32;
-        while p != -1 && states[p as usize].get(ch) == Some(q) {
-            states[p as usize].set(ch, clone_id);
-            p = states[p as usize].link;
+        while p != -1 && next[p as usize][ci] == q {
+            next[p as usize][ci] = clone_id;
+            p = meta[p as usize].link;
         }
-        states[q as usize].link = clone_id as i32;
+        meta[q as usize].link = clone_id as i32;
         return clone_id;
     }
 
-    let cur = states.len() as u32;
-    let cur_len = states[p_in as usize].len + 1;
-    states.push(SamState {
+    let cur = meta.len() as u32;
+    let cur_len = meta[p_in as usize].len + 1;
+    meta.push(SamMeta {
         len: cur_len,
         link: 0,
         is_req: false,
-        next: Vec::new(),
     });
+    next.push([NONE_U32; 4]);
     let mut p = p_in as i32;
-    while p != -1 && states[p as usize].get(ch).is_none() {
-        states[p as usize].set(ch, cur);
-        p = states[p as usize].link;
+    while p != -1 && next[p as usize][ci] == NONE_U32 {
+        next[p as usize][ci] = cur;
+        p = meta[p as usize].link;
     }
     if p == -1 {
-        states[cur as usize].link = 0;
+        meta[cur as usize].link = 0;
     } else {
-        let q = states[p as usize].get(ch).unwrap();
-        if states[p as usize].len + 1 == states[q as usize].len {
-            states[cur as usize].link = q as i32;
+        let q = next[p as usize][ci];
+        if meta[p as usize].len + 1 == meta[q as usize].len {
+            meta[cur as usize].link = q as i32;
         } else {
-            let clone_id = states.len() as u32;
-            let mut cloned = states[q as usize].clone();
-            cloned.len = states[p as usize].len + 1;
-            cloned.is_req = false;
-            states.push(cloned);
-            while p != -1 && states[p as usize].get(ch) == Some(q) {
-                states[p as usize].set(ch, clone_id);
-                p = states[p as usize].link;
+            let clone_id = meta.len() as u32;
+            meta.push(SamMeta {
+                len: meta[p as usize].len + 1,
+                link: meta[q as usize].link,
+                is_req: false,
+            });
+            next.push(next[q as usize]);
+            while p != -1 && next[p as usize][ci] == q {
+                next[p as usize][ci] = clone_id;
+                p = meta[p as usize].link;
             }
-            states[q as usize].link = clone_id as i32;
-            states[cur as usize].link = clone_id as i32;
+            meta[q as usize].link = clone_id as i32;
+            meta[cur as usize].link = clone_id as i32;
+        }
+    }
+    cur
+}
+
+#[inline]
+fn gen_get(adj: &[Vec<(u8, u32)>], v: usize, ch: u8) -> Option<u32> {
+    for &(c, dst) in &adj[v] {
+        if c == ch {
+            return Some(dst);
+        }
+    }
+    None
+}
+
+#[inline]
+fn gen_set(adj: &mut [Vec<(u8, u32)>], v: usize, ch: u8, dst: u32) {
+    for entry in &mut adj[v] {
+        if entry.0 == ch {
+            entry.1 = dst;
+            return;
+        }
+    }
+    adj[v].push((ch, dst));
+}
+
+fn sam_extend_general(
+    meta: &mut Vec<SamMeta>,
+    next: &mut Vec<Vec<(u8, u32)>>,
+    p_in: u32,
+    ch: u8,
+) -> u32 {
+    if let Some(q) = gen_get(next, p_in as usize, ch) {
+        if meta[q as usize].len == meta[p_in as usize].len + 1 {
+            return q;
+        }
+        let clone_id = meta.len() as u32;
+        meta.push(SamMeta {
+            len: meta[p_in as usize].len + 1,
+            link: meta[q as usize].link,
+            is_req: false,
+        });
+        let cloned_edges = next[q as usize].clone();
+        next.push(cloned_edges);
+        let mut p = p_in as i32;
+        while p != -1 && gen_get(next, p as usize, ch) == Some(q) {
+            gen_set(next, p as usize, ch, clone_id);
+            p = meta[p as usize].link;
+        }
+        meta[q as usize].link = clone_id as i32;
+        return clone_id;
+    }
+
+    let cur = meta.len() as u32;
+    let cur_len = meta[p_in as usize].len + 1;
+    meta.push(SamMeta {
+        len: cur_len,
+        link: 0,
+        is_req: false,
+    });
+    next.push(Vec::new());
+    let mut p = p_in as i32;
+    while p != -1 && gen_get(next, p as usize, ch).is_none() {
+        gen_set(next, p as usize, ch, cur);
+        p = meta[p as usize].link;
+    }
+    if p == -1 {
+        meta[cur as usize].link = 0;
+    } else {
+        let q = gen_get(next, p as usize, ch).unwrap();
+        if meta[p as usize].len + 1 == meta[q as usize].len {
+            meta[cur as usize].link = q as i32;
+        } else {
+            let clone_id = meta.len() as u32;
+            meta.push(SamMeta {
+                len: meta[p as usize].len + 1,
+                link: meta[q as usize].link,
+                is_req: false,
+            });
+            let cloned_edges = next[q as usize].clone();
+            next.push(cloned_edges);
+            while p != -1 && gen_get(next, p as usize, ch) == Some(q) {
+                gen_set(next, p as usize, ch, clone_id);
+                p = meta[p as usize].link;
+            }
+            meta[q as usize].link = clone_id as i32;
+            meta[cur as usize].link = clone_id as i32;
         }
     }
     cur
@@ -157,12 +298,12 @@ pub fn build_sam_model(req: &[Vec<u8>]) -> SamModel {
                 w_sam_1: 0,
                 w_sam: 0,
             },
-            states: vec![SamState {
+            meta: vec![SamMeta {
                 len: 0,
                 link: -1,
                 is_req: false,
-                next: Vec::new(),
             }],
+            edges: SamEdges::General(vec![Vec::new()]),
             m_sam: vec![0],
             left_sum: vec![0],
             right_sum: vec![0],
@@ -171,82 +312,168 @@ pub fn build_sam_model(req: &[Vec<u8>]) -> SamModel {
         };
     }
 
-    // 1. Build prefix trie of `req` (at most L + 1 nodes).
     let total_len: usize = req.iter().map(|s| s.len()).sum();
     let max_len = req.iter().map(|s| s.len()).max().unwrap_or(0);
-    let mut trie_next: Vec<Vec<(u8, u32)>> = Vec::with_capacity(total_len + 1);
-    let mut trie_req_id: Vec<u32> = Vec::with_capacity(total_len + 1);
-    trie_next.push(Vec::new());
-    trie_req_id.push(NONE_U32);
 
-    for (sid, s) in req.iter().enumerate() {
-        let mut u = 0usize;
+    // Detect alphabet size to choose zero-allocation inline Small4 vs General transitions.
+    let mut c2i = [255u8; 256];
+    let mut sigma = 0usize;
+    'alpha: for s in req {
         for &b in s {
-            let found = trie_next[u].iter().find(|&&(c, _)| c == b).map(|&(_, v)| v);
-            u = match found {
-                Some(v) => v as usize,
-                None => {
+            if c2i[b as usize] == 255 {
+                if sigma == 4 {
+                    sigma = 5;
+                    break 'alpha;
+                }
+                c2i[b as usize] = sigma as u8;
+                sigma += 1;
+            }
+        }
+    }
+
+    let (meta, edges, pref_parent, req_id) = if sigma <= 4 {
+        // 1a. Zero-allocation prefix trie in Vec<[u32; 4]>.
+        let mut trie_next: Vec<[u32; 4]> = Vec::with_capacity(total_len + 1);
+        let mut trie_req_id: Vec<u32> = Vec::with_capacity(total_len + 1);
+        trie_next.push([NONE_U32; 4]);
+        trie_req_id.push(NONE_U32);
+
+        for (sid, s) in req.iter().enumerate() {
+            let mut u = 0usize;
+            for &b in s {
+                let ci = c2i[b as usize] as usize;
+                let v = trie_next[u][ci];
+                u = if v != NONE_U32 {
+                    v as usize
+                } else {
                     let nid = trie_next.len() as u32;
-                    trie_next[u].push((b, nid));
-                    trie_next.push(Vec::new());
+                    trie_next[u][ci] = nid;
+                    trie_next.push([NONE_U32; 4]);
                     trie_req_id.push(NONE_U32);
                     nid as usize
+                };
+            }
+            trie_req_id[u] = sid as u32;
+        }
+
+        // 2a. Trie-BFS Generalized Suffix Automaton in flat Vec<[u32; 4]>.
+        let cap = (trie_next.len() * 2).min(total_len * 2 + 4);
+        let mut meta: Vec<SamMeta> = Vec::with_capacity(cap);
+        let mut next: Vec<[u32; 4]> = Vec::with_capacity(cap);
+        let mut pref_parent: Vec<u32> = Vec::with_capacity(cap);
+        let mut req_id: Vec<u32> = Vec::with_capacity(cap);
+        meta.push(SamMeta {
+            len: 0,
+            link: -1,
+            is_req: false,
+        });
+        next.push([NONE_U32; 4]);
+        pref_parent.push(NONE_U32);
+        req_id.push(NONE_U32);
+
+        let mut sam_of_trie = vec![0u32; trie_next.len()];
+        let mut q = VecDeque::with_capacity(trie_next.len());
+        q.push_back(0u32);
+        while let Some(u) = q.pop_front() {
+            let su = sam_of_trie[u as usize];
+            let row = trie_next[u as usize];
+            for ci in 0..4 {
+                let v = row[ci];
+                if v == NONE_U32 {
+                    continue;
                 }
-            };
-        }
-        trie_req_id[u] = sid as u32;
-    }
-
-    // 2. Trie-BFS construction of exact Generalized Suffix Automaton (at most 2*L states).
-    let mut states: Vec<SamState> = Vec::with_capacity(trie_next.len() * 2);
-    states.push(SamState {
-        len: 0,
-        link: -1,
-        is_req: false,
-        next: Vec::new(),
-    });
-    let mut pref_parent: Vec<u32> = Vec::with_capacity(trie_next.len() * 2);
-    let mut req_id: Vec<u32> = Vec::with_capacity(trie_next.len() * 2);
-    pref_parent.push(NONE_U32);
-    req_id.push(NONE_U32);
-
-    let mut sam_of_trie = vec![0u32; trie_next.len()];
-    let mut q = VecDeque::with_capacity(trie_next.len());
-    q.push_back(0u32);
-    while let Some(u) = q.pop_front() {
-        let su = sam_of_trie[u as usize];
-        for &(ch, v) in &trie_next[u as usize] {
-            let sv = sam_extend(&mut states, su, ch);
-            while pref_parent.len() < states.len() {
-                pref_parent.push(NONE_U32);
-                req_id.push(NONE_U32);
+                let sv = sam_extend_small4(&mut meta, &mut next, su, ci);
+                while pref_parent.len() < meta.len() {
+                    pref_parent.push(NONE_U32);
+                    req_id.push(NONE_U32);
+                }
+                sam_of_trie[v as usize] = sv;
+                debug_assert_eq!(pref_parent[sv as usize], NONE_U32);
+                pref_parent[sv as usize] = su;
+                let rid = trie_req_id[v as usize];
+                if rid != NONE_U32 {
+                    meta[sv as usize].is_req = true;
+                    req_id[sv as usize] = rid;
+                }
+                q.push_back(v);
             }
-            sam_of_trie[v as usize] = sv;
-            debug_assert_eq!(pref_parent[sv as usize], NONE_U32);
-            pref_parent[sv as usize] = su;
-            let rid = trie_req_id[v as usize];
-            if rid != NONE_U32 {
-                states[sv as usize].is_req = true;
-                req_id[sv as usize] = rid;
-            }
-            q.push_back(v);
         }
-    }
-    drop(trie_next);
-    drop(trie_req_id);
-    drop(sam_of_trie);
+        (meta, SamEdges::Small4 { next, c2i }, pref_parent, req_id)
+    } else {
+        // 1b. General byte-alphabet prefix trie.
+        let mut trie_next: Vec<Vec<(u8, u32)>> = Vec::with_capacity(total_len + 1);
+        let mut trie_req_id: Vec<u32> = Vec::with_capacity(total_len + 1);
+        trie_next.push(Vec::new());
+        trie_req_id.push(NONE_U32);
+
+        for (sid, s) in req.iter().enumerate() {
+            let mut u = 0usize;
+            for &b in s {
+                let found = trie_next[u].iter().find(|&&(c, _)| c == b).map(|&(_, v)| v);
+                u = match found {
+                    Some(v) => v as usize,
+                    None => {
+                        let nid = trie_next.len() as u32;
+                        trie_next[u].push((b, nid));
+                        trie_next.push(Vec::new());
+                        trie_req_id.push(NONE_U32);
+                        nid as usize
+                    }
+                };
+            }
+            trie_req_id[u] = sid as u32;
+        }
+
+        // 2b. Trie-BFS Generalized Suffix Automaton for general byte alphabets.
+        let mut meta: Vec<SamMeta> = Vec::with_capacity(trie_next.len() * 2);
+        let mut next: Vec<Vec<(u8, u32)>> = Vec::with_capacity(trie_next.len() * 2);
+        let mut pref_parent: Vec<u32> = Vec::with_capacity(trie_next.len() * 2);
+        let mut req_id: Vec<u32> = Vec::with_capacity(trie_next.len() * 2);
+        meta.push(SamMeta {
+            len: 0,
+            link: -1,
+            is_req: false,
+        });
+        next.push(Vec::new());
+        pref_parent.push(NONE_U32);
+        req_id.push(NONE_U32);
+
+        let mut sam_of_trie = vec![0u32; trie_next.len()];
+        let mut q = VecDeque::with_capacity(trie_next.len());
+        q.push_back(0u32);
+        while let Some(u) = q.pop_front() {
+            let su = sam_of_trie[u as usize];
+            for &(ch, v) in &trie_next[u as usize] {
+                let sv = sam_extend_general(&mut meta, &mut next, su, ch);
+                while pref_parent.len() < meta.len() {
+                    pref_parent.push(NONE_U32);
+                    req_id.push(NONE_U32);
+                }
+                sam_of_trie[v as usize] = sv;
+                debug_assert_eq!(pref_parent[sv as usize], NONE_U32);
+                pref_parent[sv as usize] = su;
+                let rid = trie_req_id[v as usize];
+                if rid != NONE_U32 {
+                    meta[sv as usize].is_req = true;
+                    req_id[sv as usize] = rid;
+                }
+                q.push_back(v);
+            }
+        }
+        (meta, SamEdges::General(next), pref_parent, req_id)
+    };
 
     // 3. Bucket-sort states by `len` ascending in O(|states| + max_len).
-    let n_st = states.len();
+    let n_st = meta.len();
     let mut cnt = vec![0usize; max_len + 1];
-    for st in &states {
+    for st in &meta {
         cnt[st.len as usize] += 1;
     }
     for l in 1..=max_len {
         cnt[l] += cnt[l - 1];
     }
     let mut order = vec![0u32; n_st];
-    for (v, st) in states.iter().enumerate() {
+    for (v, st) in meta.iter().enumerate() {
         let l = st.len as usize;
         cnt[l] -= 1;
         order[cnt[l]] = v as u32;
@@ -261,17 +488,14 @@ pub fn build_sam_model(req: &[Vec<u8>]) -> SamModel {
         if v == 0 {
             continue;
         }
-        let mut r_sum = 0u64;
-        for &(_, dst) in &states[v].next {
-            r_sum += m_sam[dst as usize];
-        }
+        let r_sum = edges.sum_children(v, &m_sam);
         right_sum[v] = r_sum;
         let mut val = left_sum[v].max(r_sum);
-        if states[v].is_req && val < 1 {
+        if meta[v].is_req && val < 1 {
             val = 1;
         }
         m_sam[v] = val;
-        let lk = states[v].link;
+        let lk = meta[v].link;
         if lk > 0 {
             left_sum[lk as usize] += val;
         }
@@ -281,8 +505,8 @@ pub fn build_sam_model(req: &[Vec<u8>]) -> SamModel {
     let mut diff = vec![0i128; max_len + 2];
     let mut n_substrings = 0usize;
     for v in 1..n_st {
-        let lo = (states[states[v].link as usize].len + 1) as usize;
-        let hi = states[v].len as usize;
+        let lo = (meta[meta[v].link as usize].len + 1) as usize;
+        let hi = meta[v].len as usize;
         n_substrings += hi - lo + 1;
         let mv = m_sam[v] as i128;
         if mv > 0 {
@@ -315,7 +539,8 @@ pub fn build_sam_model(req: &[Vec<u8>]) -> SamModel {
             w_sam_1,
             w_sam,
         },
-        states,
+        meta,
+        edges,
         m_sam,
         left_sum,
         right_sum,
@@ -324,106 +549,116 @@ pub fn build_sam_model(req: &[Vec<u8>]) -> SamModel {
     }
 }
 
-impl SamModel {
-    /// Applies the exact OpenAI Section 2 period rule in place on the already-built
-    /// Generalized Suffix Automaton using the prefix/suffix overlap-support restriction
-    /// (`O(L)` memory, zero `O(L^2)` substring enumeration).
-    ///
-    /// By Theorem 4.1 & 4.2 of the overlap-support reduction, `m(w)` is constant across
-    /// every string in a SAM equivalence class even with the full period rule, `u(w)` is
-    /// supported only on prefix states (`pref_parent[v] != NONE`), `d(w)` is constant across
-    /// each SAM state, and every active period rule `(A, v, w, k)` lives on overlap states
-    /// `O = P ∩ Q`. The blocking sums follow the exact telescoping identity
-    /// `m(x) - B_A(x; m) = D_A(x) + T_A(x)`.
-    ///
-    /// After this call, `self.bounds.w_sam_1 == W` and `self.bounds.w_sam == W_max` match
-    /// the exact full-vocabulary OpenAI forced counts bit-for-bit, and `self.solve_euler`
-    /// extracts the Euler tour of the strengthened degree-balanced multigraph `G(m)`.
-    /// Returns `true` if `w_sam` or `w_sam_1` strictly increased.
-    pub fn apply_period_rule(&mut self, req: &[Vec<u8>]) -> bool {
-        let n_st = self.states.len();
-        if req.is_empty() || n_st <= 1 {
-            return false;
-        }
-        let old_w1 = self.bounds.w_sam_1;
-        let old_wmax = self.bounds.w_sam;
-        let max_len = req.iter().map(|s| s.len()).max().unwrap_or(0);
-        if max_len < 2 {
-            return false;
-        }
+/// Fused exact `(D_A(x) - d(x)) + T_A(x)`, aborting as soon as the running sum reaches `>= limit`.
+#[inline]
+fn eval_da_tail_plus_ta(
+    meta: &[SamMeta],
+    edges: &SamEdges,
+    u_sam: &[u64],
+    d_sam: &[u64],
+    v_x: usize,
+    x_len: usize,
+    pat: &[u8],
+    max_len: usize,
+    limit: u64,
+) -> Option<u64> {
+    let p = pat.len();
+    let mut sum = 0u64;
 
-        // 1. Mark suffix states `in_q` by walking `link` from every required-string state.
-        let mut in_q = vec![false; n_st];
-        for v in 1..n_st {
-            if self.states[v].is_req {
-                let mut cur = v as i32;
-                while cur > 0 && !in_q[cur as usize] {
-                    in_q[cur as usize] = true;
-                    cur = self.states[cur as usize].link;
+    match edges {
+        SamEdges::Small4 { next, c2i } => {
+            // Fused mu0 == 0 pass directly on inline [u32; 4] table.
+            {
+                let mut cur = v_x;
+                let mut lpref = x_len;
+                let mut rpos = x_len % p;
+                while lpref < max_len {
+                    let exp_ci = c2i[pat[rpos] as usize] as usize;
+                    let mult = 1u64 + ((lpref - x_len) / p) as u64;
+                    let target_len = (lpref + 1) as u32;
+                    let row = next[cur];
+                    for ci in 0..4 {
+                        if ci != exp_ci {
+                            let nxt = row[ci];
+                            if nxt != NONE_U32 {
+                                let nu = u_sam[nxt as usize];
+                                if nu > 0 && meta[nxt as usize].len == target_len {
+                                    sum = sum.saturating_add(mult.saturating_mul(nu));
+                                    if sum >= limit {
+                                        return None;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let next_on_path = row[exp_ci];
+                    if next_on_path == NONE_U32 {
+                        break;
+                    }
+                    cur = next_on_path as usize;
+                    let dv = d_sam[cur];
+                    if dv > 0 {
+                        sum = sum.saturating_add(dv);
+                        if sum >= limit {
+                            return None;
+                        }
+                    }
+                    lpref += 1;
+                    rpos += 1;
+                    if rpos == p {
+                        rpos = 0;
+                    }
                 }
             }
-        }
 
-        // 2. Map every prefix state `v` to a representative required string `src_req[v]`
-        //    so `w_1(v) == &req[src_req[v]][..states[v].len]` in O(1) without allocating strings.
-        let mut src_req = vec![NONE_U32; n_st];
-        for (sid, s) in req.iter().enumerate() {
-            let mut cur = 0usize;
-            for (step_idx, &b) in s.iter().enumerate() {
-                cur = self.states[cur].get(b).expect("SAM missing prefix byte") as usize;
-                debug_assert_eq!(self.states[cur].len as usize, step_idx + 1);
-                if src_req[cur] == NONE_U32 {
-                    src_req[cur] = sid as u32;
+            if x_len >= max_len || p <= 1 {
+                return Some(sum);
+            }
+            let max_mu = (max_len - 1 - x_len).min(p - 1);
+            for mu0 in 1..=max_mu {
+                let min_lpref = x_len + mu0;
+                let mut cur = 0usize;
+                let mut lpref = 0usize;
+                let mut rpos = p - mu0;
+                while lpref < max_len {
+                    let exp_ci = c2i[pat[rpos] as usize] as usize;
+                    let row = next[cur];
+                    if lpref >= min_lpref {
+                        let mult = 1u64 + ((lpref - min_lpref) / p) as u64;
+                        let target_len = (lpref + 1) as u32;
+                        for ci in 0..4 {
+                            if ci != exp_ci {
+                                let nxt = row[ci];
+                                if nxt != NONE_U32 {
+                                    let nu = u_sam[nxt as usize];
+                                    if nu > 0 && meta[nxt as usize].len == target_len {
+                                        sum = sum.saturating_add(mult.saturating_mul(nu));
+                                        if sum >= limit {
+                                            return None;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let next_on_path = row[exp_ci];
+                    if next_on_path == NONE_U32 {
+                        break;
+                    }
+                    cur = next_on_path as usize;
+                    lpref += 1;
+                    rpos += 1;
+                    if rpos == p {
+                        rpos = 0;
+                    }
+                }
+                if lpref < min_lpref {
+                    break;
                 }
             }
+            Some(sum)
         }
-
-        let mut is_overlap = vec![false; n_st];
-        let mut n_overlaps = 0usize;
-        for v in 1..n_st {
-            if in_q[v] && src_req[v] != NONE_U32 {
-                is_overlap[v] = true;
-                n_overlaps += 1;
-            }
-        }
-        if n_overlaps == 0 {
-            return false;
-        }
-
-        // 3. Bucket-sort SAM states by `len` ascending in O(n_st + max_len).
-        let mut cnt = vec![0usize; max_len + 1];
-        for st in &self.states {
-            cnt[st.len as usize] += 1;
-        }
-        for l in 1..=max_len {
-            cnt[l] += cnt[l - 1];
-        }
-        let mut order = vec![0u32; n_st];
-        for (v, st) in self.states.iter().enumerate() {
-            let l = st.len as usize;
-            cnt[l] -= 1;
-            order[cnt[l]] = v as u32;
-        }
-
-        // Helper: fused exact (D_A(x) - d(x)) + T_A(x), aborting as soon as running sum >= limit.
-        // The mu0 == 0 walk starts directly at v_x and accumulates both d_sam along A[0..n) and
-        // off-path u_sam in a single pass. Subsequent mu0 = 1..=min(max_len - 1 - x_len, p - 1)
-        // walks break early whenever A[-mu0 : x_len) leaves V (by substring closure of V).
-        #[inline]
-        fn eval_da_tail_plus_ta(
-            states: &[SamState],
-            u_sam: &[u64],
-            d_sam: &[u64],
-            v_x: usize,
-            x_len: usize,
-            pat: &[u8],
-            max_len: usize,
-            limit: u64,
-        ) -> Option<u64> {
-            let p = pat.len();
-            let mut sum = 0u64;
-
-            // Fused pass: mu0 == 0 (D_A tail + T_A^(r=0)) starting directly at v_x.
+        SamEdges::General(adj) => {
             {
                 let mut cur = v_x;
                 let mut lpref = x_len;
@@ -433,12 +668,12 @@ impl SamModel {
                     let mult = 1u64 + ((lpref - x_len) / p) as u64;
                     let target_len = (lpref + 1) as u32;
                     let mut next_on_path = NONE_U32;
-                    for &(ch, nxt) in &states[cur].next {
+                    for &(ch, nxt) in &adj[cur] {
                         if ch == expected {
                             next_on_path = nxt;
                         } else {
                             let nu = u_sam[nxt as usize];
-                            if nu > 0 && states[nxt as usize].len == target_len {
+                            if nu > 0 && meta[nxt as usize].len == target_len {
                                 sum = sum.saturating_add(mult.saturating_mul(nu));
                                 if sum >= limit {
                                     return None;
@@ -480,12 +715,12 @@ impl SamModel {
                     if lpref >= min_lpref {
                         let mult = 1u64 + ((lpref - min_lpref) / p) as u64;
                         let target_len = (lpref + 1) as u32;
-                        for &(ch, nxt) in &states[cur].next {
+                        for &(ch, nxt) in &adj[cur] {
                             if ch == expected {
                                 next_on_path = nxt;
                             } else {
                                 let nu = u_sam[nxt as usize];
-                                if nu > 0 && states[nxt as usize].len == target_len {
+                                if nu > 0 && meta[nxt as usize].len == target_len {
                                     sum = sum.saturating_add(mult.saturating_mul(nu));
                                     if sum >= limit {
                                         return None;
@@ -493,7 +728,7 @@ impl SamModel {
                                 }
                             }
                         }
-                    } else if let Some(nxt) = states[cur].get(expected) {
+                    } else if let Some(nxt) = gen_get(adj, cur, expected) {
                         next_on_path = nxt;
                     }
                     if next_on_path == NONE_U32 {
@@ -506,17 +741,93 @@ impl SamModel {
                         rpos = 0;
                     }
                 }
-                // If A[-mu0 : x_len) is not in V, then for every mu0' > mu0 the word
-                // A[-mu0' : x_len) contains A[-mu0 : x_len) as a suffix and is also not in V.
                 if lpref < min_lpref {
                     break;
                 }
             }
             Some(sum)
         }
+    }
+}
 
-        // 4. Bottom-up forced counts with exact period rule on overlap states.
-        //    Store pending triggers in a flat intrusive linked-list pool (0 per-state heap allocs).
+impl SamModel {
+    /// Applies the exact OpenAI Section 2 period rule in place on the already-built
+    /// Generalized Suffix Automaton using the prefix/suffix overlap-support restriction
+    /// (`O(L)` memory, zero `O(L^2)` substring enumeration) with zero-dependency
+    /// `std::thread::scope` parallelism across independent length-level states and triggers.
+    ///
+    /// After this call, `self.bounds.w_sam_1 == W` and `self.bounds.w_sam == W_max` match
+    /// the exact full-vocabulary OpenAI forced counts bit-for-bit, and `self.solve_euler`
+    /// extracts the Euler tour of the strengthened degree-balanced multigraph `G(m)`.
+    /// Returns `true` if `w_sam` or `w_sam_1` strictly increased.
+    pub fn apply_period_rule(&mut self, req: &[Vec<u8>]) -> bool {
+        let n_st = self.meta.len();
+        if req.is_empty() || n_st <= 1 {
+            return false;
+        }
+        let old_w1 = self.bounds.w_sam_1;
+        let old_wmax = self.bounds.w_sam;
+        let max_len = req.iter().map(|s| s.len()).max().unwrap_or(0);
+        if max_len < 2 {
+            return false;
+        }
+
+        // 1. Mark suffix states `in_q` by walking `link` from every required-string state.
+        let mut in_q = vec![false; n_st];
+        for v in 1..n_st {
+            if self.meta[v].is_req {
+                let mut cur = v as i32;
+                while cur > 0 && !in_q[cur as usize] {
+                    in_q[cur as usize] = true;
+                    cur = self.meta[cur as usize].link;
+                }
+            }
+        }
+
+        // 2. Map every prefix state `v` to a representative required string `src_req[v]`
+        //    so `w_1(v) == &req[src_req[v]][..meta[v].len]` in O(1) without allocating strings.
+        let mut src_req = vec![NONE_U32; n_st];
+        for (sid, s) in req.iter().enumerate() {
+            let mut cur = 0usize;
+            for (step_idx, &b) in s.iter().enumerate() {
+                cur = self.edges.get(cur, b).expect("SAM missing prefix byte") as usize;
+                debug_assert_eq!(self.meta[cur].len as usize, step_idx + 1);
+                if src_req[cur] == NONE_U32 {
+                    src_req[cur] = sid as u32;
+                }
+            }
+        }
+
+        let mut is_overlap = vec![false; n_st];
+        let mut n_overlaps = 0usize;
+        for v in 1..n_st {
+            if in_q[v] && src_req[v] != NONE_U32 {
+                is_overlap[v] = true;
+                n_overlaps += 1;
+            }
+        }
+        if n_overlaps == 0 {
+            return false;
+        }
+
+        // 3. Bucket-sort SAM states into contiguous length ranges `level_off[l]..level_off[l+1]`.
+        let mut level_cnt = vec![0usize; max_len + 1];
+        for st in &self.meta {
+            level_cnt[st.len as usize] += 1;
+        }
+        let mut level_off = vec![0usize; max_len + 2];
+        for l in 0..=max_len {
+            level_off[l + 1] = level_off[l] + level_cnt[l];
+        }
+        let mut order = vec![0u32; n_st];
+        let mut pos = level_off[..=max_len].to_vec();
+        for (v, st) in self.meta.iter().enumerate() {
+            let l = st.len as usize;
+            order[pos[l]] = v as u32;
+            pos[l] += 1;
+        }
+
+        // 4. Bottom-up forced counts by strictly decreasing length with exact period rule.
         let mut m_sam = vec![0u64; n_st];
         let mut left_sum = vec![0u64; n_st];
         let mut right_sum = vec![0u64; n_st];
@@ -525,129 +836,337 @@ impl SamModel {
         let mut trig_head = vec![NONE_U32; n_st];
         let mut trig_pool: Vec<(u32, u32, u32)> = Vec::new(); // (p_state, k, next_idx)
 
+        let n_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8);
+        let allow_par = n_threads > 1 && n_st >= 32_768;
+
         let mut pi = vec![0usize; max_len + 1];
         let mut prefix_states = vec![0u32; max_len + 1];
         let mut trigs_buf: Vec<(u32, u32)> = Vec::new();
         let mut best_k_buf: Vec<(u32, u32)> = Vec::new();
 
-        for &v_u32 in order.iter().rev() {
-            let v = v_u32 as usize;
-            if v == 0 {
+        for length in (1..=max_len).rev() {
+            let level = &order[level_off[length]..level_off[length + 1]];
+            if level.is_empty() {
                 continue;
             }
-            let length = self.states[v].len as usize;
-            let mut r_sum = 0u64;
-            for &(_, dst) in &self.states[v].next {
-                r_sum += m_sam[dst as usize];
-            }
-            right_sum[v] = r_sum;
 
-            let mut val = left_sum[v].max(r_sum);
-            if self.states[v].is_req && val < 1 {
-                val = 1;
-            }
-
-            if is_overlap[v] && trig_head[v] != NONE_U32 {
-                trigs_buf.clear();
-                let mut cur_t = trig_head[v];
-                while cur_t != NONE_U32 {
-                    let (ps, k, nxt) = trig_pool[cur_t as usize];
-                    trigs_buf.push((ps, k));
-                    cur_t = nxt;
+            // Decide whether this level has enough independent work to parallelize across states.
+            let mut active_in_level = 0usize;
+            if allow_par && level.len() >= 128 {
+                for &v_u32 in level {
+                    let v = v_u32 as usize;
+                    if is_overlap[v] && (trig_head[v] != NONE_U32 || self.meta[v].is_req) {
+                        active_in_level += 1;
+                        if active_in_level >= 64 {
+                            break;
+                        }
+                    }
                 }
-                trigs_buf.sort_unstable();
-                best_k_buf.clear();
-                for &(p_state, k) in &trigs_buf {
-                    if let Some(last) = best_k_buf.last_mut() {
-                        if last.0 == p_state {
-                            if k > last.1 {
-                                last.1 = k;
+            }
+
+            if allow_par && active_in_level >= 64 {
+                let meta_ref = &self.meta;
+                let edges_ref = &self.edges;
+                let m_ref = &m_sam;
+                let ls_ref = &left_sum;
+                let u_ref = &u_sam;
+                let d_ref = &d_sam;
+                let ov_ref = &is_overlap;
+                let sr_ref = &src_req;
+                let th_ref = &trig_head;
+                let tp_ref = &trig_pool;
+
+                let chunk_size = (level.len() + n_threads - 1) / n_threads;
+                let chunk_outs: Vec<(Vec<(usize, u64, u64)>, Vec<(usize, u32, u32)>)> =
+                    std::thread::scope(|s| {
+                        let mut handles = Vec::with_capacity(n_threads);
+                        for chunk in level.chunks(chunk_size) {
+                            handles.push(s.spawn(move || {
+                                let mut pi_l = vec![0usize; length + 1];
+                                let mut ps_l = vec![0u32; length + 1];
+                                let mut tb_l: Vec<(u32, u32)> = Vec::new();
+                                let mut bk_l: Vec<(u32, u32)> = Vec::new();
+                                let mut vals = Vec::with_capacity(chunk.len());
+                                let mut emits: Vec<(usize, u32, u32)> = Vec::new();
+
+                                for &v_u32 in chunk {
+                                    let v = v_u32 as usize;
+                                    let r_sum = edges_ref.sum_children(v, m_ref);
+                                    let mut val = ls_ref[v].max(r_sum);
+                                    if meta_ref[v].is_req && val < 1 {
+                                        val = 1;
+                                    }
+
+                                    if ov_ref[v] && th_ref[v] != NONE_U32 {
+                                        tb_l.clear();
+                                        let mut cur_t = th_ref[v];
+                                        while cur_t != NONE_U32 {
+                                            let (ps, k, nxt) = tp_ref[cur_t as usize];
+                                            tb_l.push((ps, k));
+                                            cur_t = nxt;
+                                        }
+                                        tb_l.sort_unstable();
+                                        bk_l.clear();
+                                        for &(p_state, k) in &tb_l {
+                                            if let Some(last) = bk_l.last_mut() {
+                                                if last.0 == p_state {
+                                                    if k > last.1 {
+                                                        last.1 = k;
+                                                    }
+                                                    continue;
+                                                }
+                                            }
+                                            bk_l.push((p_state, k));
+                                        }
+                                        for &(p_state, k) in &bk_l {
+                                            if r_sum + (k as u64) <= val {
+                                                continue;
+                                            }
+                                            let max_possible = r_sum + (k as u64) + 1;
+                                            let limit = max_possible - val;
+                                            let p_len = meta_ref[p_state as usize].len as usize;
+                                            let pat =
+                                                &req[sr_ref[p_state as usize] as usize][..p_len];
+                                            if let Some(bs) = eval_da_tail_plus_ta(
+                                                meta_ref, edges_ref, u_ref, d_ref, v, length, pat,
+                                                max_len, limit,
+                                            ) {
+                                                let cand = max_possible - bs;
+                                                if cand > val {
+                                                    val = cand;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    let uv = val - ls_ref[v];
+                                    let dv = val - r_sum;
+                                    vals.push((v, val, r_sum));
+
+                                    if ov_ref[v] && length >= 2 && uv > 0 && dv > 0 {
+                                        let wb = &req[sr_ref[v] as usize][..length];
+                                        pi_l[0] = 0;
+                                        let mut j = 0usize;
+                                        for i in 1..length {
+                                            while j > 0 && wb[i] != wb[j] {
+                                                j = pi_l[j - 1];
+                                            }
+                                            if wb[i] == wb[j] {
+                                                j += 1;
+                                            }
+                                            pi_l[i] = j;
+                                        }
+                                        if pi_l[length - 1] > 0 {
+                                            let mut cur = 0u32;
+                                            ps_l[0] = 0;
+                                            for i in 0..length {
+                                                cur = edges_ref.get(cur as usize, wb[i]).unwrap();
+                                                ps_l[i + 1] = cur;
+                                            }
+                                            let mut b = pi_l[length - 1];
+                                            while b > 0 {
+                                                let p = length - b;
+                                                let q = p - pi_l[p - 1];
+                                                if p % q == 0 && q < p {
+                                                    b = pi_l[b - 1];
+                                                    continue;
+                                                }
+                                                let p_state = ps_l[p];
+                                                let mut k = 1usize;
+                                                while k * p < length {
+                                                    let tw = ps_l[length - k * p] as usize;
+                                                    emits.push((tw, p_state, k as u32));
+                                                    k += 1;
+                                                }
+                                                b = pi_l[b - 1];
+                                            }
+                                        }
+                                    }
+                                }
+                                (vals, emits)
+                            }));
+                        }
+                        handles.into_iter().map(|h| h.join().unwrap()).collect()
+                    });
+
+                for (vals, emits) in chunk_outs {
+                    for (v, val, r_sum) in vals {
+                        right_sum[v] = r_sum;
+                        m_sam[v] = val;
+                        u_sam[v] = val - left_sum[v];
+                        d_sam[v] = val - r_sum;
+                        let lk = self.meta[v].link;
+                        if lk > 0 {
+                            left_sum[lk as usize] += val;
+                        }
+                    }
+                    for (tw, p_state, k) in emits {
+                        debug_assert!(is_overlap[tw]);
+                        let idx = trig_pool.len() as u32;
+                        trig_pool.push((p_state, k, trig_head[tw]));
+                        trig_head[tw] = idx;
+                    }
+                }
+                continue;
+            }
+
+            // Sequential level (with parallel fan-out across pending triggers on hot short states).
+            for &v_u32 in level {
+                let v = v_u32 as usize;
+                let r_sum = self.edges.sum_children(v, &m_sam);
+                right_sum[v] = r_sum;
+
+                let mut val = left_sum[v].max(r_sum);
+                if self.meta[v].is_req && val < 1 {
+                    val = 1;
+                }
+
+                if is_overlap[v] && trig_head[v] != NONE_U32 {
+                    trigs_buf.clear();
+                    let mut cur_t = trig_head[v];
+                    while cur_t != NONE_U32 {
+                        let (ps, k, nxt) = trig_pool[cur_t as usize];
+                        trigs_buf.push((ps, k));
+                        cur_t = nxt;
+                    }
+                    trigs_buf.sort_unstable();
+                    best_k_buf.clear();
+                    for &(p_state, k) in &trigs_buf {
+                        if let Some(last) = best_k_buf.last_mut() {
+                            if last.0 == p_state {
+                                if k > last.1 {
+                                    last.1 = k;
+                                }
+                                continue;
                             }
-                            continue;
+                        }
+                        best_k_buf.push((p_state, k));
+                    }
+
+                    if allow_par && best_k_buf.len() >= 64 {
+                        let meta_ref = &self.meta;
+                        let edges_ref = &self.edges;
+                        let u_ref = &u_sam;
+                        let d_ref = &d_sam;
+                        let sr_ref = &src_req;
+                        let init_val = val;
+                        let chunk_size = (best_k_buf.len() + n_threads - 1) / n_threads;
+                        let best_par = std::thread::scope(|s| {
+                            let mut handles = Vec::with_capacity(n_threads);
+                            for chunk in best_k_buf.chunks(chunk_size) {
+                                handles.push(s.spawn(move || {
+                                    let mut local_val = init_val;
+                                    for &(p_state, k) in chunk {
+                                        if r_sum + (k as u64) <= local_val {
+                                            continue;
+                                        }
+                                        let max_possible = r_sum + (k as u64) + 1;
+                                        let limit = max_possible - local_val;
+                                        let p_len = meta_ref[p_state as usize].len as usize;
+                                        let pat = &req[sr_ref[p_state as usize] as usize][..p_len];
+                                        if let Some(bs) = eval_da_tail_plus_ta(
+                                            meta_ref, edges_ref, u_ref, d_ref, v, length, pat,
+                                            max_len, limit,
+                                        ) {
+                                            let cand = max_possible - bs;
+                                            if cand > local_val {
+                                                local_val = cand;
+                                            }
+                                        }
+                                    }
+                                    local_val
+                                }));
+                            }
+                            handles
+                                .into_iter()
+                                .map(|h| h.join().unwrap())
+                                .max()
+                                .unwrap_or(init_val)
+                        });
+                        if best_par > val {
+                            val = best_par;
+                        }
+                    } else {
+                        for &(p_state, k) in &best_k_buf {
+                            if r_sum + (k as u64) <= val {
+                                continue;
+                            }
+                            let max_possible = r_sum + (k as u64) + 1;
+                            let limit = max_possible - val;
+                            let p_len = self.meta[p_state as usize].len as usize;
+                            let pat = &req[src_req[p_state as usize] as usize][..p_len];
+                            if let Some(blocked_surplus) = eval_da_tail_plus_ta(
+                                &self.meta,
+                                &self.edges,
+                                &u_sam,
+                                &d_sam,
+                                v,
+                                length,
+                                pat,
+                                max_len,
+                                limit,
+                            ) {
+                                let cand = max_possible - blocked_surplus;
+                                if cand > val {
+                                    val = cand;
+                                }
+                            }
                         }
                     }
-                    best_k_buf.push((p_state, k));
                 }
-                for &(p_state, k) in &best_k_buf {
-                    // Since every emitted rule originates from a source v_src with d(v_src) >= 1,
-                    // D_A(v) - d(v) >= 1 always, so the rule bound is at most r_sum + k.
-                    if r_sum + (k as u64) <= val {
-                        continue;
-                    }
-                    let max_possible = r_sum + (k as u64) + 1;
-                    let limit = max_possible - val;
-                    let p_len = self.states[p_state as usize].len as usize;
-                    let pat = &req[src_req[p_state as usize] as usize][..p_len];
-                    if let Some(blocked_surplus) = eval_da_tail_plus_ta(
-                        &self.states,
-                        &u_sam,
-                        &d_sam,
-                        v,
-                        length,
-                        pat,
-                        max_len,
-                        limit,
-                    ) {
-                        let cand = max_possible - blocked_surplus;
-                        if cand > val {
-                            val = cand;
+
+                m_sam[v] = val;
+                u_sam[v] = val - left_sum[v];
+                d_sam[v] = val - r_sum;
+                let lk = self.meta[v].link;
+                if lk > 0 {
+                    left_sum[lk as usize] += val;
+                }
+
+                // Shift-Lemma filter (Lemma 3.1): only overlap states with u(v) > 0 && d(v) > 0.
+                if is_overlap[v] && length >= 2 && u_sam[v] > 0 && d_sam[v] > 0 {
+                    let wb = &req[src_req[v] as usize][..length];
+                    pi[0] = 0;
+                    let mut j = 0usize;
+                    for i in 1..length {
+                        while j > 0 && wb[i] != wb[j] {
+                            j = pi[j - 1];
                         }
+                        if wb[i] == wb[j] {
+                            j += 1;
+                        }
+                        pi[i] = j;
                     }
-                }
-            }
-
-            m_sam[v] = val;
-            u_sam[v] = val - left_sum[v];
-            d_sam[v] = val - r_sum;
-            let lk = self.states[v].link;
-            if lk > 0 {
-                left_sum[lk as usize] += val;
-            }
-
-            // By the Shift Lemma (Lemma 3.1), any triggered rule from v with u(v) == 0 or
-            // d(v) == 0 is already dominated by lambda(w) or rho(w) at target w. Hence only
-            // overlap states with BOTH u(v) > 0 and d(v) > 0 can emit binding period rules,
-            // and for every such state d(v) > 0 guarantees D_A(v) + T_A(v) >= d(v) > 0 in O(1).
-            if is_overlap[v] && length >= 2 && u_sam[v] > 0 && d_sam[v] > 0 {
-                let wb = &req[src_req[v] as usize][..length];
-                pi[0] = 0;
-                let mut j = 0usize;
-                for i in 1..length {
-                    while j > 0 && wb[i] != wb[j] {
-                        j = pi[j - 1];
-                    }
-                    if wb[i] == wb[j] {
-                        j += 1;
-                    }
-                    pi[i] = j;
-                }
-                if pi[length - 1] > 0 {
-                    let mut cur = 0u32;
-                    prefix_states[0] = 0;
-                    for i in 0..length {
-                        cur = self.states[cur as usize].get(wb[i]).unwrap();
-                        prefix_states[i + 1] = cur;
-                    }
-                    let mut b = pi[length - 1];
-                    while b > 0 {
-                        let p = length - b;
-                        let q = p - pi[p - 1];
-                        // Primitive periods dominate all integer multiples (Lemma 7.5).
-                        if p % q == 0 && q < p {
+                    if pi[length - 1] > 0 {
+                        let mut cur = 0u32;
+                        prefix_states[0] = 0;
+                        for i in 0..length {
+                            cur = self.edges.get(cur as usize, wb[i]).unwrap();
+                            prefix_states[i + 1] = cur;
+                        }
+                        let mut b = pi[length - 1];
+                        while b > 0 {
+                            let p = length - b;
+                            let q = p - pi[p - 1];
+                            if p % q == 0 && q < p {
+                                b = pi[b - 1];
+                                continue;
+                            }
+                            let p_state = prefix_states[p];
+                            let mut k = 1usize;
+                            while k * p < length {
+                                let tw = prefix_states[length - k * p] as usize;
+                                debug_assert!(is_overlap[tw]);
+                                let idx = trig_pool.len() as u32;
+                                trig_pool.push((p_state, k as u32, trig_head[tw]));
+                                trig_head[tw] = idx;
+                                k += 1;
+                            }
                             b = pi[b - 1];
-                            continue;
                         }
-                        let p_state = prefix_states[p];
-                        let mut k = 1usize;
-                        while k * p < length {
-                            let tw = prefix_states[length - k * p] as usize;
-                            debug_assert!(is_overlap[tw]);
-                            let idx = trig_pool.len() as u32;
-                            trig_pool.push((p_state, k as u32, trig_head[tw]));
-                            trig_head[tw] = idx;
-                            k += 1;
-                        }
-                        b = pi[b - 1];
                     }
                 }
             }
@@ -656,8 +1175,8 @@ impl SamModel {
         // 5. Recompute exact W and W_max via the length difference array.
         let mut diff = vec![0i128; max_len + 2];
         for v in 1..n_st {
-            let lo = (self.states[self.states[v].link as usize].len + 1) as usize;
-            let hi = self.states[v].len as usize;
+            let lo = (self.meta[self.meta[v].link as usize].len + 1) as usize;
+            let hi = self.meta[v].len as usize;
             let mv = m_sam[v] as i128;
             if mv > 0 {
                 diff[lo] += mv;
@@ -690,15 +1209,9 @@ impl SamModel {
     }
 
     /// Extracts a superstring in O(L) time and O(L) memory from the exact balanced base
-    /// multigraph `G(m_0)` compressed onto the Generalized Suffix Automaton states:
-    ///   - up-edges `pref_parent[v] -> v` with multiplicity `u_0(v) = m_sam[v] - left_sum[v]`,
-    ///   - down-edges `v -> link[v]` with multiplicity `d_0(v) = m_sam[v] - right_sum[v]`.
-    ///
-    /// `G(m_0)` is provably degree-balanced (`indeg == outdeg` at every SAM state) with total
-    /// up-edges equal to `W_sam_1 <= OPT`. Hierholzer's algorithm decomposes `G(m_0)` into
-    /// Eulerian components, extracts the exact required-string order from each component,
-    /// rotates each cycle at its minimum overlap, and stitches multiple components via
-    /// `solve_greedy_linear`.
+    /// multigraph `G(m)` compressed onto the Generalized Suffix Automaton states, using a
+    /// zero-allocation CSR adjacency table for Hierholzer decomposition plus `O(L)` 2-cut
+    /// cycle splicing into internal trail edges.
     pub fn solve_euler(&self, req: &[Vec<u8>]) -> SamEulerResult {
         let n = req.len();
         if n == 0 {
@@ -718,11 +1231,14 @@ impl SamModel {
             };
         }
 
-        let n_st = self.states.len();
-        let mut adj: Vec<Vec<(u32, u64)>> = vec![Vec::new(); n_st];
-        let mut indeg = vec![0u64; n_st];
-        let mut outdeg = vec![0u64; n_st];
+        let n_st = self.meta.len();
+        let mut slot_deg = vec![0u32; n_st];
         let mut total_up: u64 = 0;
+
+        #[cfg(debug_assertions)]
+        let mut indeg = vec![0u64; n_st];
+        #[cfg(debug_assertions)]
+        let mut outdeg = vec![0u64; n_st];
 
         for v in 1..n_st {
             let mv = self.m_sam[v];
@@ -733,44 +1249,85 @@ impl SamModel {
             if u > 0 {
                 let p = self.pref_parent[v] as usize;
                 assert!(p != NONE_U32 as usize, "u_0(v) > 0 on non-prefix SAM state {}", v);
-                adj[p].push((v as u32, u));
-                outdeg[p] += u;
-                indeg[v] += u;
+                slot_deg[p] += 1;
                 total_up += u;
+                #[cfg(debug_assertions)]
+                {
+                    outdeg[p] += u;
+                    indeg[v] += u;
+                }
             }
             let d = mv - self.right_sum[v];
             if d > 0 {
-                let lk = self.states[v].link as usize;
-                adj[v].push((lk as u32, d));
-                outdeg[v] += d;
-                indeg[lk] += d;
+                slot_deg[v] += 1;
+                #[cfg(debug_assertions)]
+                {
+                    let lk = self.meta[v].link as usize;
+                    outdeg[v] += d;
+                    indeg[lk] += d;
+                }
             }
         }
 
-        debug_assert_eq!(indeg, outdeg, "G_sam is not degree-balanced!");
-        debug_assert_eq!(total_up as usize, self.bounds.w_sam_1);
+        #[cfg(debug_assertions)]
+        {
+            assert_eq!(indeg, outdeg, "G_sam is not degree-balanced!");
+            assert_eq!(total_up as usize, self.bounds.w_sam_1);
+        }
+
+        // Build flat CSR adjacency (zero per-state Vec allocations).
+        let mut off = vec![0u32; n_st + 1];
+        for i in 0..n_st {
+            off[i + 1] = off[i] + slot_deg[i];
+        }
+        let total_slots = off[n_st] as usize;
+        let mut adj_dst = vec![0u32; total_slots];
+        let mut adj_cnt = vec![0u64; total_slots];
+        let mut fill_pos = off[..n_st].to_vec();
+
+        for v in 1..n_st {
+            let mv = self.m_sam[v];
+            if mv == 0 {
+                continue;
+            }
+            let u = mv - self.left_sum[v];
+            if u > 0 {
+                let p = self.pref_parent[v] as usize;
+                let idx = fill_pos[p] as usize;
+                adj_dst[idx] = v as u32;
+                adj_cnt[idx] = u;
+                fill_pos[p] += 1;
+            }
+            let d = mv - self.right_sum[v];
+            if d > 0 {
+                let lk = self.meta[v].link as u32;
+                let idx = fill_pos[v] as usize;
+                adj_dst[idx] = lk;
+                adj_cnt[idx] = d;
+                fill_pos[v] += 1;
+            }
+        }
+        drop(slot_deg);
+        drop(fill_pos);
 
         // Sort vertices by `len` ascending so each disconnected component starts at its shortest vertex.
-        let max_len = self.states.iter().map(|s| s.len as usize).max().unwrap_or(0);
+        let max_len = self.meta.iter().map(|s| s.len as usize).max().unwrap_or(0);
         let mut cnt = vec![0usize; max_len + 1];
-        for st in &self.states {
+        for st in &self.meta {
             cnt[st.len as usize] += 1;
         }
         for l in 1..=max_len {
             cnt[l] += cnt[l - 1];
         }
         let mut by_len_asc = vec![0u32; n_st];
-        for (v, st) in self.states.iter().enumerate() {
+        for (v, st) in self.meta.iter().enumerate() {
             let l = st.len as usize;
             cnt[l] -= 1;
             by_len_asc[cnt[l]] = v as u32;
         }
 
-        // Hierholzer Eulerian decomposition:
-        // - The component containing root `0` is split at every visit to `0` into separate
-        //   zero-overlap linear excursions (`trails`).
-        // - Every component not containing `0` is a closed periodic cycle (`cycs`).
-        let mut ptr = vec![0usize; n_st];
+        // Hierholzer Eulerian decomposition on CSR.
+        let mut ptr = off[..n_st].to_vec();
         let mut seen_req = vec![false; n];
         let mut trails: Vec<Vec<usize>> = Vec::new();
         let mut cycs: Vec<Vec<usize>> = Vec::new();
@@ -779,23 +1336,25 @@ impl SamModel {
 
         for &start_u32 in &by_len_asc {
             let start = start_u32 as usize;
-            while ptr[start] < adj[start].len() && adj[start][ptr[start]].1 == 0 {
+            let start_end = off[start + 1];
+            while ptr[start] < start_end && adj_cnt[ptr[start] as usize] == 0 {
                 ptr[start] += 1;
             }
-            if ptr[start] >= adj[start].len() {
+            if ptr[start] >= start_end {
                 continue;
             }
             stack_v.clear();
             circuit_v.clear();
             stack_v.push(start);
             while let Some(&u) = stack_v.last() {
-                while ptr[u] < adj[u].len() && adj[u][ptr[u]].1 == 0 {
+                let u_end = off[u + 1];
+                while ptr[u] < u_end && adj_cnt[ptr[u] as usize] == 0 {
                     ptr[u] += 1;
                 }
-                if ptr[u] < adj[u].len() {
-                    let ei = ptr[u];
-                    adj[u][ei].1 -= 1;
-                    let nxt = adj[u][ei].0 as usize;
+                if ptr[u] < u_end {
+                    let ei = ptr[u] as usize;
+                    adj_cnt[ei] -= 1;
+                    let nxt = adj_dst[ei] as usize;
                     stack_v.push(nxt);
                 } else {
                     circuit_v.push(stack_v.pop().unwrap());
@@ -850,10 +1409,7 @@ impl SamModel {
             }
         }
 
-        // O(L) 2-cut splicing of disconnected periodic cycles into internal edges of `trails`
-        // (resolves tandem-repeat cycles that G(m_0) leaves detached from their flanking trail).
-        // If G(m_0) has no 0-trails and >= 2 closed cycles (e.g. U5), open the longest cycle
-        // at its minimum overlap to seed `trails` so cycle-into-cycle 2-cut splicing runs too.
+        // O(L) 2-cut splicing of disconnected periodic cycles into internal edges of `trails`.
         let num_components = trails.len() + cycs.len();
         if trails.is_empty() && cycs.len() >= 2 {
             let best_idx = (0..cycs.len())
@@ -902,18 +1458,12 @@ impl SamModel {
             };
         }
 
-        // Multiple components: build trimmed contigs, deduplicate/prune any accidental
-        // substring containment before calling solve_greedy_linear, and compare merged
-        // contig string vs flattened rotated req order.
         let contigs: Vec<Vec<u8>> = comp_orders.iter().map(|ord| merge_order(ord)).collect();
         let contigs_req = preprocess_linear(&contigs);
         let (_, ordered_contigs) = solve_greedy_linear(&contigs_req);
         let rot_contigs = best_cyclic_rotation(&ordered_contigs);
         let sup_contigs = merge_order(&rot_contigs);
 
-        // Map each kept rotated contig back to its component order, then append any
-        // component whose contig was already contained inside another contig so `full_order`
-        // is always a valid permutation of all `n` strings in `req`.
         let mut contig_map: std::collections::HashMap<&[u8], Vec<usize>> =
             std::collections::HashMap::with_capacity(contigs.len());
         for (ci, c) in contigs.iter().enumerate() {
@@ -964,8 +1514,7 @@ fn splice_cycles_into_trails(
         if cycs.is_empty() {
             break;
         }
-        // Build compact AC prefix trie over all strings in `cycs`.
-        let mut cyc_items: Vec<(usize, usize, usize)> = Vec::new(); // (req_idx, cyc_id, pos_in_cyc)
+        let mut cyc_items: Vec<(usize, usize, usize)> = Vec::new();
         for (cid, cyc) in cycs.iter().enumerate() {
             for (pos, &ri) in cyc.iter().enumerate() {
                 cyc_items.push((ri, cid, pos));
@@ -1022,7 +1571,6 @@ fn splice_cycles_into_trails(
             }
         }
 
-        // DFS subtree intervals [tin[w], tout[w]) over cyc_items.
         let mut tin = vec![0usize; n_nodes];
         let mut tout = vec![0usize; n_nodes];
         let mut dfs_items: Vec<usize> = Vec::with_capacity(cyc_items.len());
@@ -1044,7 +1592,6 @@ fn splice_cycles_into_trails(
             }
         }
 
-        // Minimum adjacent overlap inside each cycle (standalone open drops this edge).
         let min_ov: Vec<usize> = cycs
             .iter()
             .map(|cyc| {
@@ -1060,8 +1607,6 @@ fn splice_cycles_into_trails(
             })
             .collect();
 
-        // For each cycle cid, find the best positive-saving splice into any internal edge (a, b) of trails.
-        // Entry: (saving, trail_id, edge_pos_in_trail, x_pos_in_cyc)
         let mut best_for_cyc: Vec<Option<(isize, usize, usize, usize)>> = vec![None; cycs.len()];
 
         for (ti, trail) in trails.iter().enumerate() {
@@ -1119,8 +1664,7 @@ fn splice_cycles_into_trails(
             }
         }
 
-        // Collect positive-saving splices, sort by saving descending, and apply non-conflicting ones.
-        let mut chosen: Vec<(isize, usize, usize, usize, usize)> = Vec::new(); // (saving, ti, pi, cid, x_pos)
+        let mut chosen: Vec<(isize, usize, usize, usize, usize)> = Vec::new();
         for (cid, opt) in best_for_cyc.into_iter().enumerate() {
             if let Some((sav, ti, pi, x_pos)) = opt {
                 chosen.push((sav, ti, pi, cid, x_pos));
@@ -1131,7 +1675,8 @@ fn splice_cycles_into_trails(
         }
         chosen.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.3.cmp(&b.3)));
 
-        let mut used_edge: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
+        let mut used_edge: std::collections::HashSet<(usize, usize)> =
+            std::collections::HashSet::new();
         let mut by_trail: std::collections::HashMap<usize, Vec<(usize, usize, usize)>> =
             std::collections::HashMap::new();
         let mut spliced_cyc = vec![false; cycs.len()];
@@ -1143,7 +1688,6 @@ fn splice_cycles_into_trails(
         }
 
         for (ti, mut ops) in by_trail {
-            // Sort by edge index descending so insertions don't shift earlier indices.
             ops.sort_by(|a, b| b.0.cmp(&a.0));
             for (pi, cid, x_pos) in ops {
                 let cyc = &cycs[cid];
