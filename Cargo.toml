@@ -2,9 +2,13 @@
 name = "scs2approx"
 version = "0.1.0"
 edition = "2021"
-description = "A polynomial-time 2-approximation for Shortest Common Superstring, with a per-instance lower-bound certificate"
+description = "Shortest Common Superstring 2-approximation, linear-memory bounds (W_sam, LB_Rauzy), M_0 Multi-Cut, and exact ATSP BnB with per-instance optimality certificates"
 license = "MIT"
 readme = "README.md"
+repository = "https://github.com/ACNoonan/scs-2approx"
+homepage = "https://github.com/ACNoonan/scs-2approx"
+keywords = ["superstring", "scs", "algorithms", "suffix-array", "branch-and-bound"]
+categories = ["algorithms", "command-line-utilities"]
 
 [lib]
 name = "scs2approx"
