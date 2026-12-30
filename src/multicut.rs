@@ -1181,6 +1181,19 @@ pub struct MultiCutResult {
 /// `Or-Opt(1..4) + orientation-preserving 3-opt` local search.
 pub fn solve_m0_multicut(strings: &[Vec<u8>], max_ls_passes: usize) -> MultiCutResult {
     let req = crate::linear::preprocess_linear(strings);
+    solve_m0_multicut_preprocessed(&req, max_ls_passes, None)
+}
+
+/// Same as `solve_m0_multicut`, but accepts an already substring-free slice `req` and an
+/// optional upper bound `best_ub`. When `best_ub == Some(ub)` and `ap_open_lb >= ub`,
+/// `ub` is already certified 0% optimal, so the second Hungarian `M_0` solve, multi-cut
+/// patching, and local search are skipped (returning `final_len == usize::MAX` to indicate
+/// the caller should keep its existing superstring).
+pub fn solve_m0_multicut_preprocessed(
+    req: &[Vec<u8>],
+    max_ls_passes: usize,
+    best_ub: Option<usize>,
+) -> MultiCutResult {
     if req.is_empty() {
         return MultiCutResult {
             superstring: Vec::new(),
@@ -1190,17 +1203,28 @@ pub fn solve_m0_multicut(strings: &[Vec<u8>], max_ls_passes: usize) -> MultiCutR
             final_len: 0,
         };
     }
-    let (ov, adj) = crate::rauzy::all_pairs_overlaps(&req);
-    let ap_open_lb = solve_ap_open(&req, &ov);
-    let (assign, m0_cost) = solve_min_cycle_cover(&req, &ov, true);
-    let mc_ord = m0_multicut_pack(&req, &ov, &adj, &assign);
-    let raw_multicut_len = order_length(&req, &ov, &mc_ord);
-    let final_ord = if max_ls_passes > 0 {
-        local_search_order(&req, &ov, &adj, &mc_ord, max_ls_passes)
+    let (ov, adj) = crate::rauzy::all_pairs_overlaps(req);
+    let ap_open_lb = solve_ap_open(req, &ov);
+    if let Some(ub) = best_ub {
+        if ap_open_lb >= ub {
+            return MultiCutResult {
+                superstring: Vec::new(),
+                m0_cost: 0,
+                ap_open_lb,
+                raw_multicut_len: usize::MAX,
+                final_len: usize::MAX,
+            };
+        }
+    }
+    let (assign, m0_cost) = solve_min_cycle_cover(req, &ov, true);
+    let mc_ord = m0_multicut_pack(req, &ov, &adj, &assign);
+    let raw_multicut_len = order_length(req, &ov, &mc_ord);
+    let final_ord = if max_ls_passes > 0 && raw_multicut_len > ap_open_lb {
+        local_search_order(req, &ov, &adj, &mc_ord, max_ls_passes)
     } else {
         mc_ord
     };
-    let superstring = assemble_order(&req, &ov, &final_ord);
+    let superstring = assemble_order(req, &ov, &final_ord);
     let final_len = superstring.len();
     MultiCutResult {
         superstring,

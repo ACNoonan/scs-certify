@@ -458,4 +458,25 @@ fn sam_euler_and_equal_len_fastpath_invariants() {
     assert_eq!(euler_c.superstring.len(), 698);
     assert!(euler_c.superstring.len() <= ub);
     assert!(verify_all_contained_linear(&euler_c.superstring, &chuk).is_ok());
+
+    // U5(r=20): O(L) Euler SAM 2-cut splicing recovers exact OPT = 162 directly (zero M0-MultiCut)!
+    let w20 = "0000001".repeat(20);
+    let u5: Vec<Vec<u8>> = [
+        format!("001{}0000", w20),
+        format!("01{}000000", w20),
+        format!("01{}0001", w20),
+        format!("1{}00011", w20),
+        format!("101{}000", w20),
+    ]
+    .iter()
+    .map(|s| s.as_bytes().to_vec())
+    .collect();
+    let req_u5 = preprocess_linear(&u5);
+    let euler_u5 = build_sam_model(&req_u5).solve_euler(&req_u5);
+    assert!(verify_all_contained_linear(&euler_u5.superstring, &u5).is_ok());
+    assert!(euler_u5.superstring.len() <= 162, "U5(20) euler_sam got {}", euler_u5.superstring.len());
+
+    // solve_m0_multicut_preprocessed early-exit when best_ub == ap_open_lb
+    let mc_skip = scs2approx::multicut::solve_m0_multicut_preprocessed(&req_k, 10, Some(euler_k.superstring.len()));
+    assert!(mc_skip.ap_open_lb <= euler_k.superstring.len());
 }

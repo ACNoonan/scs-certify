@@ -14,6 +14,7 @@ use std::collections::VecDeque;
 
 use crate::improve::{best_cyclic_rotation, merge_order};
 use crate::linear::{preprocess_linear, solve_greedy_linear};
+use crate::strings::overlap;
 
 const NONE_U32: u32 = u32::MAX;
 
@@ -401,10 +402,14 @@ impl SamModel {
             by_len_asc[cnt[l]] = v as u32;
         }
 
-        // Hierholzer Eulerian decomposition per component.
+        // Hierholzer Eulerian decomposition:
+        // - The component containing root `0` is split at every visit to `0` into separate
+        //   zero-overlap linear excursions (`trails`).
+        // - Every component not containing `0` is a closed periodic cycle (`cycs`).
         let mut ptr = vec![0usize; n_st];
         let mut seen_req = vec![false; n];
-        let mut comp_orders: Vec<Vec<Vec<u8>>> = Vec::new();
+        let mut trails: Vec<Vec<usize>> = Vec::new();
+        let mut cycs: Vec<Vec<usize>> = Vec::new();
         let mut stack_v: Vec<usize> = Vec::new();
         let mut circuit_v: Vec<usize> = Vec::new();
 
@@ -434,20 +439,42 @@ impl SamModel {
             }
             circuit_v.reverse();
 
-            let mut ord: Vec<Vec<u8>> = Vec::new();
-            for &v in &circuit_v {
-                let rid = self.req_id[v];
-                if rid != NONE_U32 {
-                    let ri = rid as usize;
-                    if !seen_req[ri] {
-                        seen_req[ri] = true;
-                        ord.push(req[ri].clone());
+            if start == 0 {
+                let mut cur_exc: Vec<usize> = Vec::new();
+                for &v in &circuit_v {
+                    if v == 0 {
+                        if !cur_exc.is_empty() {
+                            trails.push(std::mem::take(&mut cur_exc));
+                        }
+                        continue;
+                    }
+                    let rid = self.req_id[v];
+                    if rid != NONE_U32 {
+                        let ri = rid as usize;
+                        if !seen_req[ri] {
+                            seen_req[ri] = true;
+                            cur_exc.push(ri);
+                        }
                     }
                 }
-            }
-            if !ord.is_empty() {
-                let rot = best_cyclic_rotation(&ord);
-                comp_orders.push(rot);
+                if !cur_exc.is_empty() {
+                    trails.push(cur_exc);
+                }
+            } else {
+                let mut ord: Vec<usize> = Vec::new();
+                for &v in &circuit_v {
+                    let rid = self.req_id[v];
+                    if rid != NONE_U32 {
+                        let ri = rid as usize;
+                        if !seen_req[ri] {
+                            seen_req[ri] = true;
+                            ord.push(ri);
+                        }
+                    }
+                }
+                if !ord.is_empty() {
+                    cycs.push(ord);
+                }
             }
         }
 
@@ -455,12 +482,52 @@ impl SamModel {
         for (i, &seen) in seen_req.iter().enumerate() {
             debug_assert!(seen, "Required string {} missed in G_sam Euler tour", i);
             if !seen {
-                comp_orders.push(vec![req[i].clone()]);
+                trails.push(vec![i]);
             }
         }
 
-        let num_components = comp_orders.len();
-        if num_components == 1 {
+        // O(L) 2-cut splicing of disconnected periodic cycles into internal edges of `trails`
+        // (resolves tandem-repeat cycles that G(m_0) leaves detached from their flanking trail).
+        // If G(m_0) has no 0-trails and >= 2 closed cycles (e.g. U5), open the longest cycle
+        // at its minimum overlap to seed `trails` so cycle-into-cycle 2-cut splicing runs too.
+        let num_components = trails.len() + cycs.len();
+        if trails.is_empty() && cycs.len() >= 2 {
+            let best_idx = (0..cycs.len())
+                .max_by_key(|&ci| {
+                    let tot: usize = cycs[ci].iter().map(|&ri| req[ri].len()).sum();
+                    (tot, cycs[ci].len())
+                })
+                .unwrap();
+            let seed = cycs.swap_remove(best_idx);
+            let k = seed.len();
+            let cut = if k <= 1 {
+                0
+            } else {
+                (0..k)
+                    .min_by_key(|&i| overlap(&req[seed[i]], &req[seed[(i + 1) % k]]))
+                    .unwrap_or(0)
+            };
+            let mut opened = Vec::with_capacity(k);
+            let start = (cut + 1) % k;
+            opened.extend_from_slice(&seed[start..]);
+            opened.extend_from_slice(&seed[..start]);
+            trails.push(opened);
+        }
+        if !cycs.is_empty() && !trails.is_empty() {
+            splice_cycles_into_trails(req, &mut trails, &mut cycs);
+        }
+
+        let mut comp_orders: Vec<Vec<Vec<u8>>> = Vec::with_capacity(trails.len() + cycs.len());
+        for t in trails {
+            let v: Vec<Vec<u8>> = t.into_iter().map(|i| req[i].clone()).collect();
+            comp_orders.push(best_cyclic_rotation(&v));
+        }
+        for c in cycs {
+            let v: Vec<Vec<u8>> = c.into_iter().map(|i| req[i].clone()).collect();
+            comp_orders.push(best_cyclic_rotation(&v));
+        }
+
+        if comp_orders.len() == 1 {
             let ord = comp_orders.pop().unwrap();
             let sup = merge_order(&ord);
             return SamEulerResult {
@@ -518,5 +585,217 @@ impl SamModel {
             num_components,
             total_up_edges: total_up as usize,
         }
+    }
+}
+
+/// Splices disconnected periodic cycles `cycs` into internal edges `(a, b)` of `trails`
+/// whenever 2-cut splicing strictly saves characters over opening the cycle standalone.
+/// Runs in O(L) time by building an Aho-Corasick prefix trie ONLY over the cyclic strings.
+fn splice_cycles_into_trails(
+    req: &[Vec<u8>],
+    trails: &mut Vec<Vec<usize>>,
+    cycs: &mut Vec<Vec<usize>>,
+) {
+    for _pass in 0..2 {
+        if cycs.is_empty() {
+            break;
+        }
+        // Build compact AC prefix trie over all strings in `cycs`.
+        let mut cyc_items: Vec<(usize, usize, usize)> = Vec::new(); // (req_idx, cyc_id, pos_in_cyc)
+        for (cid, cyc) in cycs.iter().enumerate() {
+            for (pos, &ri) in cyc.iter().enumerate() {
+                cyc_items.push((ri, cid, pos));
+            }
+        }
+        let total_cyc_len: usize = cyc_items.iter().map(|&(ri, _, _)| req[ri].len()).sum();
+        let mut next: Vec<Vec<(u8, u32)>> = Vec::with_capacity(total_cyc_len + 1);
+        let mut term: Vec<u32> = Vec::with_capacity(total_cyc_len + 1);
+        next.push(Vec::new());
+        term.push(NONE_U32);
+        for (item_id, &(ri, _, _)) in cyc_items.iter().enumerate() {
+            let mut u = 0usize;
+            for &b in &req[ri] {
+                let found = next[u].iter().find(|&&(c, _)| c == b).map(|&(_, v)| v);
+                u = match found {
+                    Some(v) => v as usize,
+                    None => {
+                        let nid = next.len() as u32;
+                        next[u].push((b, nid));
+                        next.push(Vec::new());
+                        term.push(NONE_U32);
+                        nid as usize
+                    }
+                };
+            }
+            term[u] = item_id as u32;
+        }
+        for adj in &mut next {
+            adj.sort_unstable_by_key(|&(c, _)| c);
+        }
+        let n_nodes = next.len();
+        let mut fail = vec![0u32; n_nodes];
+        let mut q = VecDeque::with_capacity(n_nodes);
+        let step = |next: &[Vec<(u8, u32)>], u: usize, ch: u8| -> Option<u32> {
+            next[u]
+                .binary_search_by_key(&ch, |&(c, _)| c)
+                .ok()
+                .map(|idx| next[u][idx].1)
+        };
+        for &(_, v) in &next[0] {
+            fail[v as usize] = 0;
+            q.push_back(v);
+        }
+        while let Some(u) = q.pop_front() {
+            let fu = fail[u as usize];
+            for idx in 0..next[u as usize].len() {
+                let (ch, v) = next[u as usize][idx];
+                let mut f = fu;
+                while f != 0 && step(&next, f as usize, ch).is_none() {
+                    f = fail[f as usize];
+                }
+                fail[v as usize] = step(&next, f as usize, ch).unwrap_or(0);
+                q.push_back(v);
+            }
+        }
+
+        // DFS subtree intervals [tin[w], tout[w]) over cyc_items.
+        let mut tin = vec![0usize; n_nodes];
+        let mut tout = vec![0usize; n_nodes];
+        let mut dfs_items: Vec<usize> = Vec::with_capacity(cyc_items.len());
+        let mut stack: Vec<(usize, usize)> = Vec::with_capacity(n_nodes);
+        stack.push((0, 0));
+        while let Some((u, ci)) = stack.pop() {
+            if ci == 0 {
+                tin[u] = dfs_items.len();
+                if term[u] != NONE_U32 {
+                    dfs_items.push(term[u] as usize);
+                }
+            }
+            if ci < next[u].len() {
+                let v = next[u][ci].1 as usize;
+                stack.push((u, ci + 1));
+                stack.push((v, 0));
+            } else {
+                tout[u] = dfs_items.len();
+            }
+        }
+
+        // Minimum adjacent overlap inside each cycle (standalone open drops this edge).
+        let min_ov: Vec<usize> = cycs
+            .iter()
+            .map(|cyc| {
+                let k = cyc.len();
+                if k <= 1 {
+                    0
+                } else {
+                    (0..k)
+                        .map(|i| overlap(&req[cyc[i]], &req[cyc[(i + 1) % k]]))
+                        .min()
+                        .unwrap_or(0)
+                }
+            })
+            .collect();
+
+        // For each cycle cid, find the best positive-saving splice into any internal edge (a, b) of trails.
+        // Entry: (saving, trail_id, edge_pos_in_trail, x_pos_in_cyc)
+        let mut best_for_cyc: Vec<Option<(isize, usize, usize, usize)>> = vec![None; cycs.len()];
+
+        for (ti, trail) in trails.iter().enumerate() {
+            if trail.len() < 2 {
+                continue;
+            }
+            for pi in 0..(trail.len() - 1) {
+                let a = trail[pi];
+                let b = trail[pi + 1];
+                let mut u = 0usize;
+                for &ch in &req[a] {
+                    while u != 0 && step(&next, u, ch).is_none() {
+                        u = fail[u] as usize;
+                    }
+                    u = step(&next, u, ch).unwrap_or(0) as usize;
+                }
+                if u == 0 {
+                    continue;
+                }
+                let ov_ab = overlap(&req[a], &req[b]) as isize;
+                let mut w = u;
+                let mut depths_checked = 0usize;
+                while w != 0 && depths_checked < 8 {
+                    let lo = tin[w];
+                    let hi = tout[w];
+                    if lo < hi {
+                        depths_checked += 1;
+                        let lim = hi.min(lo + 6);
+                        for &item_id in &dfs_items[lo..lim] {
+                            let (x, cid, x_pos) = cyc_items[item_id];
+                            let cyc = &cycs[cid];
+                            let k = cyc.len();
+                            let pred_x = cyc[(x_pos + k - 1) % k];
+                            let ov_ax = overlap(&req[a], &req[x]) as isize;
+                            let ov_pb = overlap(&req[pred_x], &req[b]) as isize;
+                            let ov_px = if k <= 1 {
+                                0
+                            } else {
+                                overlap(&req[pred_x], &req[x]) as isize
+                            };
+                            let saving = (min_ov[cid] as isize) - ov_ab - ov_px + ov_ax + ov_pb;
+                            if saving > 0 {
+                                let better = match best_for_cyc[cid] {
+                                    None => true,
+                                    Some((bs, _, _, _)) => saving > bs,
+                                };
+                                if better {
+                                    best_for_cyc[cid] = Some((saving, ti, pi, x_pos));
+                                }
+                            }
+                        }
+                    }
+                    w = fail[w] as usize;
+                }
+            }
+        }
+
+        // Collect positive-saving splices, sort by saving descending, and apply non-conflicting ones.
+        let mut chosen: Vec<(isize, usize, usize, usize, usize)> = Vec::new(); // (saving, ti, pi, cid, x_pos)
+        for (cid, opt) in best_for_cyc.into_iter().enumerate() {
+            if let Some((sav, ti, pi, x_pos)) = opt {
+                chosen.push((sav, ti, pi, cid, x_pos));
+            }
+        }
+        if chosen.is_empty() {
+            break;
+        }
+        chosen.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.3.cmp(&b.3)));
+
+        let mut used_edge: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
+        let mut by_trail: std::collections::HashMap<usize, Vec<(usize, usize, usize)>> =
+            std::collections::HashMap::new();
+        let mut spliced_cyc = vec![false; cycs.len()];
+        for (_sav, ti, pi, cid, x_pos) in chosen {
+            if used_edge.insert((ti, pi)) {
+                spliced_cyc[cid] = true;
+                by_trail.entry(ti).or_default().push((pi, cid, x_pos));
+            }
+        }
+
+        for (ti, mut ops) in by_trail {
+            // Sort by edge index descending so insertions don't shift earlier indices.
+            ops.sort_by(|a, b| b.0.cmp(&a.0));
+            for (pi, cid, x_pos) in ops {
+                let cyc = &cycs[cid];
+                let mut rotated = Vec::with_capacity(cyc.len());
+                rotated.extend_from_slice(&cyc[x_pos..]);
+                rotated.extend_from_slice(&cyc[..x_pos]);
+                trails[ti].splice((pi + 1)..(pi + 1), rotated);
+            }
+        }
+
+        let mut rem_cycs = Vec::new();
+        for (cid, cyc) in cycs.drain(..).enumerate() {
+            if !spliced_cyc[cid] {
+                rem_cycs.push(cyc);
+            }
+        }
+        *cycs = rem_cycs;
     }
 }

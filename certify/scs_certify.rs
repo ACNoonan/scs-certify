@@ -30,7 +30,7 @@ use scs2approx::improve::{
     best_cyclic_rotation, improve_or_opt, improve_or_opt_preprocessed, merge_order, trim_superstring,
 };
 use scs2approx::linear::{preprocess_linear, solve_greedy_linear, verify_all_contained_linear};
-use scs2approx::multicut::solve_m0_multicut;
+use scs2approx::multicut::solve_m0_multicut_preprocessed;
 use scs2approx::rauzy::compute_lb_rauzy;
 use scs2approx::sam::build_sam_model;
 use scs2approx::solver::solve_scs_2approx;
@@ -381,16 +381,18 @@ fn certify_reads(
     let mut ap_open_lb = 0usize;
     let mut len_m0_multi = None;
     if run_multicut && best_s.len() > lb && req.len() <= 1000 {
-        let mc = solve_m0_multicut(&req, 25);
+        let mc = solve_m0_multicut_preprocessed(&req, 25, Some(best_s.len()));
         ap_open_lb = mc.ap_open_lb;
-        len_m0_multi = Some(mc.final_len);
         if ap_open_lb > lb {
             lb = ap_open_lb;
             lb_source = "AP_open";
         }
-        if mc.final_len < best_s.len() {
-            best_s = mc.superstring;
-            winner = "m0_multicut+ls";
+        if mc.final_len < usize::MAX {
+            len_m0_multi = Some(mc.final_len);
+            if mc.final_len < best_s.len() {
+                best_s = mc.superstring;
+                winner = "m0_multicut+ls";
+            }
         }
     }
 
@@ -512,8 +514,8 @@ fn self_test() {
     assert_eq!(solve_greedy_fast(&req), solve_greedy(&req, 0));
 
     // 3/2 local-search trap k=6 (2a=38, gr+oo=38, OPT=27):
-    //   (a) M0-MultiCut alone solves it to exact OPT=27 without --exact!
-    //   (b) --no-multicut --exact exercises Carpaneto-Toth BnB (bnb_nodes > 0).
+    //   (a) O(L) euler_sam (cycle-into-cycle 2-cut splicing) alone hits exact OPT=27!
+    //   (b) --no-greedy --no-multicut --exact starts from 2a=38 and exercises Carpaneto-Toth BnB (bnb_nodes > 0).
     let trap: Vec<Vec<u8>> = [
         "01111110", "10111110", "111110111111111111",
         "111111011111111111", "1111111111011111", "1111111111101111",
@@ -521,12 +523,12 @@ fn self_test() {
     .iter()
     .map(|s| s.as_bytes().to_vec())
     .collect();
-    let c_trap_mc = certify_reads(&trap, true, true, false, false).expect("M0-MultiCut trap self-test failed");
+    let c_trap_mc = certify_reads(&trap, true, true, false, false).expect("trap self-test failed");
     assert_eq!(c_trap_mc.superstring.len(), 27);
-    let c_exact = certify_reads(&trap, true, false, false, true).expect("exact BnB self-test failed");
+    let c_exact = certify_reads(&trap, false, false, false, true).expect("exact BnB self-test failed");
     assert_eq!(c_exact.superstring.len(), 27);
     assert_eq!(c_exact.lb, 27);
-    assert!(c_exact.bnb_nodes > 0, "Expected exact BnB to branch when multicut disabled");
+    assert!(c_exact.bnb_nodes > 0, "Expected exact BnB to branch from 2-approx UB=38");
 
     // DualStair(M=8): compact-first path closes OPT=48 via LB_Rauzy without full trie,
     // strictly beating W_max = 34 (verified directly via solve_scs_2approx).

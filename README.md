@@ -81,7 +81,7 @@ reports exact rational ratio (`len / lb`) and gap (`(len - lb) / lb`) in `u128` 
 |---|---|---|
 | 2-approximation (`<= 2W`) | `src/solver.rs` | Full-trie implementation of the paper's algorithm |
 | `W_max`, `W_comp` | `src/counts.rs` | Per-length and per-component forced-count lower bounds ([docs/theory.md](docs/theory.md)) |
-| `W_sam` & `euler_sam` | `src/sam.rs` | `O(L)` Generalized Suffix Automaton lower bound `W_sam` and balanced-graph `G(m_0)` Eulerian tour |
+| `W_sam` & `euler_sam` | `src/sam.rs` | `O(L)` Generalized Suffix Automaton lower bound `W_sam` and balanced-graph `G(m_0)` Eulerian tour with `O(L)` 2-cut cycle splicing |
 | `LB_Rauzy` & `O(N + nnz)` APSP | `src/rauzy.rs` | Exact `O(N alpha(n))` Component-Rauzy bound via SA-IS + LCP + DSU |
 | `O(L)` preprocess, Greedy, verify | `src/linear.rs` | Aho-Corasick substring removal, linear Greedy, and `O(L + \|T\|)` verifier |
 | `M_0` Multi-Cut & `AP_open` | `src/multicut.rs` | Iterated 2-cut cycle patching + `T_pair`/`T_3chain` opening + dual-verified `AP_open` |
@@ -280,39 +280,42 @@ on `HiFi_VNTR_n500_r1000`). Real genomes come from NCBI RefSeq (`NC_001422.1` ph
 
 | Dataset | `n` | `L` | `scs-certify` len (gap) | `scs2 solve` len (gap) | `scs-certify` 1t | `scs2` 1t / mt |
 |---|---:|---:|---|---|---:|---:|
-| `phiX174_k31_full` | 5,356 | 166k | 5,386 (0.000%) | 5,386 (0.000%) | 23.5 ms / 28 MB | 107 ms / 55 ms (41 MB) |
-| `HTT_human_k31_full` | 13,436 | 417k | 13,468 (0.000%) | 13,468 (0.000%) | 54.9 ms / 65 MB | 275 ms / 127 ms (97 MB) |
-| `SARS2_k31_full` | 29,871 | 926k | **29,901** (0.000%) | 29,930 (0.100%) | 128 ms / 138 MB | 653 ms / 287 ms (208 MB) |
-| `SARS2_k31_70pct` | 20,910 | 648k | 29,899 (0.000%) | 29,899 (0.000%) | 107 ms / 100 MB | 475 ms / 250 ms (155 MB) |
-| `Scer_chrI_k31_full` | 226,993 | 7.04M | 227,910 (0.000%) | 227,910 (0.000%) | 2.01 s / 998 MB | 18.29 s / 7.09 s (1.46 GB) |
-| `HTT_SpCas9_23nt` | 948 | 21.8k | 10,047 (0.000%) | 10,047 (0.000%) | 19.6 ms / 7 MB | 26.7 ms / 22.1 ms (10 MB) |
-| `SARS2_reads_3k_r100` | 3,000 | 300k | 29,880 (0.000%) | 29,880 (0.000%) | 122 ms / 58 MB | 408 ms / 183 ms (82 MB) |
-| `Scer_chrI_23k_r100` | 23,000 | 2.30M | **229,777** (0.049%) | 229,848 (0.080%) | 2.60 s / 538 MB | 3.01 s / 1.06 s (591 MB) |
-| `Chukhin_r4_P8` | 20 | 2.8k | **698** (0.000%) | 706 (18.456%) | 30.4 ms / 2 MB | 61.3 ms / 16.9 ms (3 MB) |
-| `Chukhin_r6_P21` | 30 | 7.7k | **1,796** (0.000%) | 1,817 (12.998%) | 10.4 ms / 3 MB | 37.3 ms / 43.3 ms (5 MB) |
-| `LocalTrap_k8` | 6 | 112 | **35** (0.000%) | 50 (47.059%) | 7.8 ms / 2 MB | 9.7 ms / 11.3 ms (2 MB) |
-| `HiFi_VNTR_n500_r1000` | 500 | 500k | **89,390** (0.000%) | 90,237 (0.948%) | 534 ms / 139 MB | 2.77 s / 1.42 s (162 MB) |
-| `MachO_strings_n500` | 500 | 27.3k | 26,410 (0.000%) | 26,410 (0.000%) | 267 ms / 13 MB | 43.5 ms / 41.5 ms (14 MB) |
-| `MachO_strings_n1500` | 1,500 | 82.4k | **75,581** (0.004%) | 75,594 (0.017%) | 161 ms / 49 MB | 109 ms / 99 ms (35 MB) |
-| `intersp_n80_r32` | 80 | 2.6k | **618** (0.000%) | 640 (3.560%) | 11.3 ms / 3 MB | 11.5 ms / 12.8 ms (3 MB) |
-| `intersp_n180_r32` | 180 | 5.8k | 1,396 (0.000%) | 1,396 (0.000%) | 10.1 ms / 3 MB | 13.3 ms / 16.9 ms (5 MB) |
+| `phiX174_k31_full` | 5,356 | 166k | 5,386 (0.000%) | 5,386 (0.000%) | 67.9 ms / 28 MB | 175 ms / 238 ms (42 MB) |
+| `HTT_human_k31_full` | 13,436 | 417k | 13,468 (0.000%) | 13,468 (0.000%) | 145 ms / 65 MB | 539 ms / 398 ms (97 MB) |
+| `SARS2_k31_full` | 29,871 | 926k | **29,901** (0.000%) | 29,930 (0.100%) | 340 ms / 139 MB | 1.97 s / 858 ms (207 MB) |
+| `SARS2_k31_70pct` | 20,910 | 648k | 29,899 (0.000%) | 29,899 (0.000%) | 272 ms / 101 MB | 1.05 s / 353 ms (154 MB) |
+| `Scer_chrI_k31_full` | 226,993 | 7.04M | 227,910 (0.000%) | 227,910 (0.000%) | 1.60 s / 1.03 GB | 10.05 s / 7.51 s (1.46 GB) |
+| `HTT_SpCas9_23nt` | 948 | 21.8k | 10,047 (0.000%) | 10,047 (0.000%) | 23.6 ms / 8 MB | 25.8 ms / 25.3 ms (9 MB) |
+| `SARS2_reads_3k_r100` | 3,000 | 300k | 29,880 (0.000%) | 29,880 (0.000%) | 76.0 ms / 60 MB | 189 ms / 115 ms (83 MB) |
+| `Scer_chrI_23k_r100` | 23,000 | 2.30M | **229,686** (0.010%) | 229,848 (0.080%) | 1.63 s / 535 MB | 2.10 s / 780 ms (591 MB) |
+| `Chukhin_r4_P8` | 20 | 2.8k | **698** (0.000%) | 706 (18.456%) | 7.2 ms / 2 MB | 8.9 ms / 15.1 ms (4 MB) |
+| `Chukhin_r6_P21` | 30 | 7.7k | **1,796** (0.000%) | 1,817 (12.998%) | 6.6 ms / 3 MB | 95.0 ms / 71.3 ms (5 MB) |
+| `LocalTrap_k8` | 6 | 112 | **35** (0.000%) | 50 (47.059%) | 6.6 ms / 2 MB | 7.1 ms / 7.8 ms (2 MB) |
+| `HiFi_VNTR_n500_r1000` | 500 | 500k | **89,390** (0.000%) | 90,237 (0.948%) | 200 ms / 103 MB | 3.05 s / 1.37 s (163 MB) |
+| `MachO_strings_n500` | 500 | 27.3k | 26,410 (0.000%) | 26,410 (0.000%) | 138 ms / 12 MB | 43.5 ms / 45.1 ms (14 MB) |
+| `MachO_strings_n1500` | 1,500 | 82.4k | **75,581** (0.004%) | 75,594 (0.017%) | 99.2 ms / 44 MB | 103 ms / 83.3 ms (36 MB) |
+| `intersp_n80_r32` | 80 | 2.6k | **618** (0.000%) | 640 (3.560%) | 8.5 ms / 3 MB | 8.0 ms / 10.2 ms (4 MB) |
+| `intersp_n180_r32` | 180 | 5.8k | 1,396 (0.000%) | 1,396 (0.000%) | 7.4 ms / 3 MB | 10.1 ms / 12.6 ms (5 MB) |
 
 Summary across all 16 datasets:
 - **Superstring length vs `scs2 solve`:** shorter on 8/16, tied on 8/16, longer on 0/16.
 - **Optimality certificates:** `scs-certify` certifies `0.000%` on 14/16 (max reported gap
-  `0.049%`), compared with 8/16 for `scs2 solve` (max reported gap `47.059%` on `LocalTrap_k8`).
+  `0.010%`), compared with 8/16 for `scs2 solve` (max reported gap `47.059%` on `LocalTrap_k8`).
 - **Speed and memory:** Single-threaded `scs-certify` is faster than single-threaded `scs2 solve`
-  on 14/16 datasets (1.2x–9.1x faster on the 8 large genome and HiFi datasets with 9–36% lower
-  peak RSS) and faster than multi-threaded `scs2 solve` on 12/16. `scs2 solve` is faster on
-  the two Mach-O string tables (`MachO_strings_n500` and `MachO_strings_n1500`) and
-  multi-threaded on `Scer_chrI_23k_r100`.
+  on 14/16 datasets (1.3x–15.2x faster on the 8 large genome and HiFi datasets with 10–37% lower
+  peak RSS) and faster than multi-threaded `scs2 solve` on 13/16. `scs2 solve` is faster on
+  `MachO_strings_n500` (138 ms vs 43.5 ms), marginally faster single-threaded on `intersp_n80_r32`
+  (8.0 ms vs 8.5 ms), and faster multi-threaded on `Scer_chrI_23k_r100` and `MachO_strings_n1500`.
 - **Where `scs2 solve` still wins (`rob-p`'s synthetic 30%-microsatellite generator, `L = 2M`):**
   On `repeats_G200000_n20000_l100` (100 bp reads with 30% tandem repeats of period 1–12),
   `scs2 solve` runs the compact period rule across all 20,000 reads and certifies `183,692`
-  (`0.000%` gap, 2.66 s 1t / 1.32 s mt), whereas `scs-certify` skips the full-trie period rule
-  above `n_req = 3,500` and returns `185,367` (`1.266%` gap vs `W_sam = 183,050`, 1.11 s 1t).
-  On `random_G200000_n20000_l100`, `scs-certify` certifies `199,987` (`0.000%` gap) in 639 ms
-  vs `scs2`'s 3.67 s 1t / 1.29 s mt (`0.001%` gap).
+  (`0.000%` gap, 2.39 s 1t / 846 ms mt, 505 MB), whereas `scs-certify`'s `O(L)` 2-cut splicing
+  reaches `183,696` (+4 bp / 0.002% above `OPT`) in 1.79 s 1t / 438 MB, with a looser `0.353%`
+  certified gap against `W_sam = 183,050` because the period rule is skipped above `n_req = 3,500`.
+  On `random_G200000_n20000_l100`, `scs-certify` certifies `199,987` (`0.000%` gap) in 1.06 s / 374 MB
+  vs `scs2`'s 1.92 s 1t / 900 ms mt (`0.001%` gap, 493 MB). On `repeats_G20000_n1000_l100`,
+  `scs-certify` is 69 bp shorter (`17,302` vs `17,371`) while `scs2`'s period-rule bound is
+  tighter (`W = 17,299`, `0.416%` vs `AP_open = 17,192`, `0.640%`).
 - **`scs2core` (tested on the 4 small/adversarial datasets):** timed out (`>30 s`) on both
   Chukhin instances, and returned length 59 (`73.5%` gap) on `LocalTrap_k8` and 645 (`4.4%`
   gap) on `intersp_n80_r32`.
@@ -324,12 +327,13 @@ Summary across all 16 datasets:
   (`src/solver.rs`) stores every distinct substring (up to `O(sum |s_i|^2)` memory). In
   `--compact` mode, or when `sum |s_i|(|s_i| + 1) / 2 > 2.5M` or `n_req > 3,500`,
   `scs-certify` skips the full-trie 2-approximation and its period rule, relying instead on
-  the `O(L)` balanced-SAM Eulerian solver (`euler_sam` on `G(m_0)`), `O(L)` Greedy, and the
-  per-instance certificate (`max(W_sam, LB_Rauzy)`, plus `AP_open` when a gap remains and
-  `n_req <= 1,000` and `--no-multicut` is not set). Because `euler_sam` omits the period rule,
-  it has no standalone worst-case `<= 2W` theorem above that cutoff, and loses to `scs2`'s
-  compact period-rule 2-approximation on large short-period tandem microsatellites (e.g.,
-  `repeats_G200000_n20000_l100`: `185,367` / `1.266%` gap vs `scs2`'s `183,692` / `0.000%` gap).
+  the `O(L)` balanced-SAM Eulerian solver with 2-cut cycle splicing (`euler_sam` on `G(m_0)`),
+  `O(L)` Greedy, and the per-instance certificate (`max(W_sam, LB_Rauzy)`, plus `AP_open` when
+  a gap remains and `n_req <= 1,000` and `--no-multicut` is not set). Because `euler_sam` omits
+  the period rule, it has no standalone worst-case `<= 2W` theorem above that cutoff, and its
+  lower bound (`W_sam`) is looser than `scs2`'s compact period-rule bound on large short-period
+  tandem microsatellites (e.g., `repeats_G200000_n20000_l100`: `183,696` / `0.353%` gap vs
+  `scs2`'s `183,692` / `0.000%` gap).
 - **Local search and `M_0` Multi-Cut have no standalone worst-case guarantee.** The fuzzer
   finds 5-string instances where trim + Or-Opt stops 43% above optimal.
 - **Lower-bound certificates can be loose.** `W_sam` can be strictly weaker than `W_max`
