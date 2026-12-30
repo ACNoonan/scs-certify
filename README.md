@@ -1,4 +1,4 @@
-# scs-2approx
+# scs-certify
 
 A zero-dependency Rust library and CLI (`scs-certify`) for **Shortest Common Superstring**
 (SCS) with per-instance lower-bound optimality certificates.
@@ -29,7 +29,7 @@ cargo run --release --bin scs-certify -- --self-test
 
 ## Use it
 
-### Library (crate `scs2approx`)
+### Library (package `scs-certify`, library `scs2approx`)
 
 ```rust
 let reads: Vec<Vec<u8>> = ["GATTACA", "TACAGA", "AGATT"]

@@ -1,12 +1,12 @@
 [package]
-name = "scs2approx"
+name = "scs-certify"
 version = "0.1.0"
 edition = "2021"
 description = "Shortest Common Superstring 2-approximation, linear-memory bounds (W_sam, LB_Rauzy), M_0 Multi-Cut, and exact ATSP BnB with per-instance optimality certificates"
 license = "MIT"
 readme = "README.md"
-repository = "https://github.com/ACNoonan/scs-2approx"
-homepage = "https://github.com/ACNoonan/scs-2approx"
+repository = "https://github.com/ACNoonan/scs-certify"
+homepage = "https://github.com/ACNoonan/scs-certify"
 keywords = ["superstring", "scs", "algorithms", "suffix-array", "branch-and-bound"]
 categories = ["algorithms", "command-line-utilities"]
 default-run = "scs-certify"
