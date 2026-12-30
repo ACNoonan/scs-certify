@@ -769,3 +769,49 @@ fn dna_scs_rc_exact_dp_bnb_and_negative_controls() {
     let bnb_h = solve_exact_bnb_rc(&hard, None, 20_000, 5000.0).unwrap();
     assert!(bnb_h.proven_optimal && bnb_h.best_len == opt_h && bnb_h.final_lb == opt_h);
 }
+
+#[test]
+fn sparse_milp_matches_exact_dp_across_open_cyclic_rc() {
+    use scs2approx::linear::verify_all_contained_linear;
+    use scs2approx::milp::{solve_exact_milp_cyclic, solve_exact_milp_open, solve_exact_milp_rc};
+    use scs2approx::variants::{
+        solve_exact_dp_cyclic, solve_exact_dp_rc, verify_all_contained_cyclic,
+        verify_all_contained_rc,
+    };
+
+    // 1. 120 random Open SCS instances vs Held-Karp exact DP (no initial witness!).
+    let mut rng = Rng::new(2041);
+    for _ in 0..120 {
+        let s = random_instance(&mut rng, b"ab", 2, 9, 3, 9);
+        let opt = solve_exact_dp(&s);
+        let res = solve_exact_milp_open(&s, None, 600, 10_000, 5000.0).unwrap();
+        assert!(res.proven_optimal, "Open MILP did not prove OPT on {:?}", s);
+        assert_eq!(res.best_len, opt, "Open MILP len != DP on {:?}", s);
+        assert_eq!(res.final_lb, opt, "Open MILP lb != DP on {:?}", s);
+        assert!(verify_all_contained_linear(res.superstring.as_ref().unwrap(), &s).is_ok());
+    }
+
+    // 2. 120 random Cyclic SCS instances vs Held-Karp Cyclic exact DP (no initial witness!).
+    let mut rng_c = Rng::new(2042);
+    for _ in 0..120 {
+        let s = random_instance(&mut rng_c, b"abc", 2, 9, 3, 9);
+        let opt = solve_exact_dp_cyclic(&s);
+        let res = solve_exact_milp_cyclic(&s, None, 600, 10_000, 5000.0).unwrap();
+        assert!(res.proven_optimal, "Cyclic MILP did not prove OPT on {:?}", s);
+        assert_eq!(res.best_len, opt, "Cyclic MILP len != DP on {:?}", s);
+        assert_eq!(res.final_lb, opt, "Cyclic MILP lb != DP on {:?}", s);
+        assert!(verify_all_contained_cyclic(res.superstring.as_ref().unwrap(), &s).is_ok());
+    }
+
+    // 3. 120 random DNA SCS-RC instances (cross-strand + palindromes) vs exact RC DP (no witness!).
+    let mut rng_r = Rng::new(2043);
+    for _ in 0..120 {
+        let s = random_instance(&mut rng_r, b"ACGT", 2, 7, 3, 8);
+        let opt = solve_exact_dp_rc(&s).unwrap();
+        let res = solve_exact_milp_rc(&s, None, 600, 10_000, 5000.0).unwrap().unwrap();
+        assert!(res.proven_optimal, "RC MILP did not prove OPT on {:?}", s);
+        assert_eq!(res.best_len, opt, "RC MILP len != DP on {:?}", s);
+        assert_eq!(res.final_lb, opt, "RC MILP lb != DP on {:?}", s);
+        assert!(verify_all_contained_rc(res.superstring.as_ref().unwrap(), &s).is_ok());
+    }
+}

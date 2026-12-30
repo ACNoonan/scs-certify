@@ -38,6 +38,7 @@ pub mod improve;
 pub mod instances;
 pub mod kmer;
 pub mod linear;
+pub mod milp;
 pub mod multicut;
 pub mod rauzy;
 pub mod rng;

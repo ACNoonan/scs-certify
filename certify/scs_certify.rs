@@ -464,25 +464,49 @@ fn certify_reads(
         }
     }
 
-    // Stage 6a (when --exact): Try zero-dependency pure-Rust exact BnB BEFORE building a full
-    // substring trie (avoids multi-second full-trie overhead on small-n long-string instances).
+    // Stage 6a (when --exact): Try zero-dependency pure-Rust exact Sparse Branch-and-Cut MILP
+    // (|E_+| <= 600, exact i128 dual verified) BEFORE HK-BnB or a full substring trie.
     let mut bnb_nodes = 0usize;
     let mut bnb_ms = 0.0f64;
     let mut bnb_ran = false;
     if use_exact && best_s.len() > lb && req.len() <= 400 {
         bnb_ran = true;
-        let bnb = solve_exact_bnb(&req, Some(&best_s), 50_000, 5000.0);
-        bnb_nodes = bnb.nodes;
-        bnb_ms = bnb.ms;
-        if let Some(sup) = bnb.superstring {
-            if sup.len() < best_s.len() {
-                best_s = sup;
-                winner = "exact_bnb";
+        let mut solved_opt = false;
+        if let Some(milp) =
+            scs2approx::milp::solve_exact_milp_open(&req, Some(&best_s), 600, 10_000, 5000.0)
+        {
+            bnb_nodes += milp.nodes;
+            bnb_ms += milp.ms;
+            if let Some(sup) = milp.superstring {
+                if sup.len() < best_s.len() {
+                    best_s = sup;
+                    winner = "exact_milp";
+                }
             }
+            if milp.final_lb > lb {
+                lb = milp.final_lb;
+                lb_source = if milp.proven_optimal {
+                    "exact_milp"
+                } else {
+                    "milp_dual_lb"
+                };
+            }
+            solved_opt = milp.proven_optimal || best_s.len() == lb;
         }
-        if bnb.final_lb > lb {
-            lb = bnb.final_lb;
-            lb_source = if bnb.proven_optimal { "exact_bnb" } else { "bnb_dual_lb" };
+        if !solved_opt && best_s.len() > lb {
+            let bnb = solve_exact_bnb(&req, Some(&best_s), 50_000, 5000.0);
+            bnb_nodes += bnb.nodes;
+            bnb_ms += bnb.ms;
+            if let Some(sup) = bnb.superstring {
+                if sup.len() < best_s.len() {
+                    best_s = sup;
+                    winner = "exact_bnb";
+                }
+            }
+            if bnb.final_lb > lb {
+                lb = bnb.final_lb;
+                lb_source = if bnb.proven_optimal { "exact_bnb" } else { "bnb_dual_lb" };
+            }
         }
     }
 

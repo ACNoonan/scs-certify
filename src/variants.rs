@@ -28,7 +28,11 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashSet};
 use std::time::Instant;
 
-use crate::bnb::{augment_one_row, decompose_cycles, hungarian_full, verify_ap_dual, BnbResult};
+use crate::bnb::{
+    apply_rc_fixing, augment_one_row, build_cut_matrix, decompose_cycles, drop_slack_cuts,
+    hungarian_full, lagrangean_subtour_dual, one_step_subtour_lift, pick_branch_subtour,
+    propagate_constraints, verify_ap_dual, BnbResult, ForbBitset,
+};
 use crate::kmer::solve_kmer_dbg;
 use crate::linear::{preprocess_linear, solve_greedy_linear, verify_all_contained_linear};
 use crate::multicut::{solve_m0_multicut_preprocessed, solve_min_cycle_cover};
@@ -507,6 +511,8 @@ pub fn solve_exact_dp_cyclic(strings: &[Vec<u8>]) -> usize {
 #[derive(Clone)]
 struct CycBnbNode {
     lb: i64,
+    cycles_cnt: usize,
+    depth: u16,
     id: usize,
     row_match: Vec<usize>,
     col_match: Vec<usize>,
@@ -514,12 +520,12 @@ struct CycBnbNode {
     v: Vec<i64>,
     forced_out: Vec<usize>,
     forced_in: Vec<usize>,
-    forbidden: Vec<(u16, u16)>,
+    forb: ForbBitset,
 }
 
 impl PartialEq for CycBnbNode {
     fn eq(&self, other: &Self) -> bool {
-        self.lb == other.lb && self.id == other.id
+        self.lb == other.lb && self.cycles_cnt == other.cycles_cnt && self.id == other.id
     }
 }
 impl Eq for CycBnbNode {}
@@ -530,7 +536,11 @@ impl PartialOrd for CycBnbNode {
 }
 impl Ord for CycBnbNode {
     fn cmp(&self, other: &Self) -> Ordering {
-        other.lb.cmp(&self.lb).then_with(|| self.id.cmp(&other.id))
+        other
+            .lb
+            .cmp(&self.lb)
+            .then_with(|| other.cycles_cnt.cmp(&self.cycles_cnt))
+            .then_with(|| self.id.cmp(&other.id))
     }
 }
 
@@ -551,150 +561,74 @@ fn extract_single_cycle(row_match: &[usize]) -> Option<Vec<usize>> {
     }
 }
 
-/// Exact integer Lagrangian Held-Karp subtour dual lower bound for an `N x N` assignment
-/// cost matrix `base_cost` where `depots` are the depot indices (`&[]` for depot-free Cyclic
-/// SCS; `&[0, 1]` for 2-depot doubled-graph SCS-RC).
-///
-/// Starting from exact Hungarian duals `(u, v)`, each iteration finds every non-depot subtour
-/// `S` (`2 <= |S| <= n - 1`), computes both outgoing and incoming reduced-cost slacks:
-///   `lam_out = min_{i in S, j not in S} (c'[i][j] - u[i] - v[j])`
-///   `lam_in  = min_{i not in S, j in S} (c'[i][j] - u[i] - v[j])`
-/// and applies the exact Held-Karp cut `sum_{i,j in S} x_{ij} <= |S| - 1` with multiplier
-/// `lam = lam_out + lam_in` (`u[i] += lam_out`, `v[j] += lam_in`, `c'[i][j] += lam` on `S x S`,
-/// `rhs_offset += (|S| - 1) * lam`), monotonically raising the dual-verified lower bound
-/// `AP(c') - rhs_offset` in exact `i64` arithmetic. Using both `lam_out` and `lam_in` makes
-/// the cut step invariant to row/column dual scaling (critical for 2-depot RC graphs).
-fn lagrangean_subtour_dual_lb(base_cost: &[Vec<i64>], depots: &[usize], max_iters: usize) -> i64 {
-    let n = base_cost.len();
-    let mut c = base_cost.to_vec();
-    let mut rhs_offset = 0i64;
-    let mut best_lb = 0i64;
-    let mut in_s = vec![false; n];
-
-    let apply_cut_set = |set: &[usize],
-                         c: &mut [Vec<i64>],
-                         next_u: &mut [i64],
-                         next_v: &mut [i64],
-                         rhs_offset: &mut i64,
-                         in_s: &mut [bool]|
-     -> i64 {
-        if set.len() < 2 || set.len() >= n || set.iter().any(|x| depots.contains(x)) {
-            return 0;
-        }
-        for &x in set {
-            in_s[x] = true;
-        }
-        let mut lam_out = INF;
-        let mut lam_in = INF;
-        for &i in set {
-            for j in 0..n {
-                if !in_s[j] {
-                    if c[i][j] < INF {
-                        let rc = c[i][j] - next_u[i] - next_v[j];
-                        if rc < lam_out {
-                            lam_out = rc;
-                        }
-                    }
-                    if c[j][i] < INF {
-                        let rc = c[j][i] - next_u[j] - next_v[i];
-                        if rc < lam_in {
-                            lam_in = rc;
-                        }
-                    }
-                }
-            }
-        }
-        let lo = if lam_out > 0 && lam_out < INF / 4 { lam_out } else { 0 };
-        let li = if lam_in > 0 && lam_in < INF / 4 { lam_in } else { 0 };
-        // Use one side at a time (prefer outgoing slack, fall back to incoming slack)
-        // so adjacent cycles split boundary slack without overshooting the Held-Karp dual.
-        let (use_lo, use_li) = if lo > 0 { (lo, 0) } else { (0, li) };
-        let lam = use_lo + use_li;
-        if lam > 0 {
-            for &i in set {
-                next_u[i] += use_lo;
-                next_v[i] += use_li;
-                for &j in set {
-                    if i != j && c[i][j] < INF {
-                        c[i][j] += lam;
-                    }
-                }
-            }
-            *rhs_offset += lam * ((set.len() - 1) as i64);
-        }
-        for &x in set {
-            in_s[x] = false;
-        }
-        lam
-    };
-
-    for _iter in 0..max_iters {
-        let Some((val, rm, _cm, u, v)) = hungarian_full(&c) else {
-            break;
-        };
-        assert!(
-            verify_ap_dual(&c, &u, &v, val).is_ok(),
-            "Lagrangian subtour AP dual infeasible"
-        );
-        let cur_lb = val - rhs_offset;
-        if cur_lb > best_lb {
-            best_lb = cur_lb;
-        }
-
-        let cycles = decompose_cycles(&rm);
-        let mut any_raised = false;
-        let mut next_u = u.clone();
-        let mut next_v = v.clone();
-
-        for cyc in &cycles {
-            if apply_cut_set(cyc, &mut c, &mut next_u, &mut next_v, &mut rhs_offset, &mut in_s) > 0
-            {
-                any_raised = true;
-            }
-        }
-
-        if any_raised {
-            // Verify post-step dual feasibility directly before crediting `post_lb`.
-            let post_dual: i64 = next_u.iter().sum::<i64>() + next_v.iter().sum::<i64>();
-            let mut ok = true;
-            'chk: for i in 0..n {
-                for j in 0..n {
-                    if c[i][j] < INF && next_u[i] + next_v[j] > c[i][j] {
-                        ok = false;
-                        break 'chk;
-                    }
-                }
-            }
-            assert!(ok, "Lagrangian post-cut dual infeasible");
-            let post_lb = post_dual - rhs_offset;
-            if post_lb > best_lb {
-                best_lb = post_lb;
-            }
-        } else {
-            // Gentle subgradient nudge on the smallest non-depot subtour to break
-            // zero-reduced-cost degeneracy and expose deeper subtours.
-            let smallest = cycles
-                .iter()
-                .filter(|c| c.len() >= 2 && c.len() < n && !c.iter().any(|x| depots.contains(x)))
-                .min_by_key(|c| c.len());
-            if let Some(cyc) = smallest {
-                for &i in cyc {
-                    for &j in cyc {
-                        if i != j && c[i][j] < INF {
-                            c[i][j] += 1;
-                        }
-                    }
-                }
-                rhs_offset += (cyc.len() - 1) as i64;
-            } else {
-                break;
+/// Reduced-cost-guided cyclic greedy tour builder: starts from each zero-rc candidate edge
+/// (preferring low Held-Karp reduced cost `c'[i][j] - u[i] - v[j]`, tie-breaking by small base cost)
+/// to build a full Hamiltonian cycle for primal warm-starting.
+fn hk_guided_cyclic_tour(
+    n: usize,
+    base_cost: &[Vec<i64>],
+    hk_cost: &[Vec<i64>],
+    u: &[i64],
+    v: &[i64],
+) -> Vec<usize> {
+    let mut edges: Vec<(i64, i64, usize, usize)> = Vec::with_capacity(n * (n - 1));
+    for i in 0..n {
+        for j in 0..n {
+            if i != j && hk_cost[i][j] < INF {
+                let rc = hk_cost[i][j] - u[i] - v[j];
+                edges.push((rc, base_cost[i][j], i, j));
             }
         }
     }
-    best_lb
+    edges.sort_unstable();
+
+    let mut next_of = vec![NONE; n];
+    let mut prev_of = vec![NONE; n];
+    let mut head_of: Vec<usize> = (0..n).collect();
+    let mut tail_of: Vec<usize> = (0..n).collect();
+    let mut merges = 0usize;
+
+    for &(_, _, i, j) in &edges {
+        if merges + 1 >= n {
+            break;
+        }
+        if next_of[i] != NONE || prev_of[j] != NONE || head_of[i] == j {
+            continue;
+        }
+        let h = head_of[i];
+        let t = tail_of[j];
+        next_of[i] = j;
+        prev_of[j] = i;
+        let mut cur = h;
+        while cur != NONE {
+            head_of[cur] = h;
+            tail_of[cur] = t;
+            cur = next_of[cur];
+        }
+        merges += 1;
+    }
+
+    let mut ord = Vec::with_capacity(n);
+    let mut seen = vec![false; n];
+    for start in 0..n {
+        if prev_of[start] == NONE && !seen[start] {
+            let mut cur = start;
+            while cur != NONE && !seen[cur] {
+                seen[cur] = true;
+                ord.push(cur);
+                cur = next_of[cur];
+            }
+        }
+    }
+    for i in 0..n {
+        if !seen[i] {
+            ord.push(i);
+        }
+    }
+    ord
 }
 
-/// Pure-Rust exact depot-free Carpaneto-Toth ATSP Branch-and-Bound for Cyclic SCS.
+/// Pure-Rust exact depot-free Held-Karp Lagrangian Branch-and-Bound (`HK-BnB`) for Cyclic SCS.
 /// Solves over all `(n - 1)!` Hamiltonian cycles on substring-free `req` (`n >= 2`),
 /// with unconditional exact integer dual verification at root and every child node.
 pub fn solve_exact_bnb_cyclic(
@@ -742,14 +676,6 @@ pub fn solve_exact_bnb_cyclic(
         }
     }
 
-    let (root_val, root_rm, root_cm, root_u, root_v) =
-        hungarian_full(&base_cost).expect("cyclic root AP infeasible");
-    assert!(
-        verify_ap_dual(&base_cost, &root_u, &root_v, root_val).is_ok(),
-        "cyclic root AP dual certificate failed"
-    );
-
-    let root_lb = root_val as usize;
     let (mut best_len, mut best_str) = if let Some(w) = initial_witness {
         assert!(
             verify_all_contained_cyclic(w, &req).is_ok(),
@@ -760,23 +686,34 @@ pub fn solve_exact_bnb_cyclic(
         (usize::MAX, None)
     };
 
+    // Root exact integer Held-Karp subtour dual.
+    let hk_iters = if n <= 150 { 50 } else { 15 };
+    let hk = lagrangean_subtour_dual(
+        &base_cost,
+        &[],
+        &[],
+        hk_iters,
+        if best_len < usize::MAX { Some(best_len as i64) } else { None },
+    )
+    .expect("cyclic root HK infeasible");
+
+    let root_cuts = hk.best_cuts;
+    let root_cost = hk.best_cost;
+    let root_rhs = hk.best_rhs;
+    let mut root_lb_i64 = hk.best_lb;
+    let root_lb = root_lb_i64.max(0) as usize;
+    let mut root_rm = hk.best_rm;
+    let mut root_cm = hk.best_cm;
+    let mut root_u = hk.best_u;
+    let mut root_v = hk.best_v;
+
     if let Some(cyc) = extract_single_cycle(&root_rm) {
         let cand = assemble_cyclic_order(&req, &cyc);
-        assert_eq!(cand.len(), root_lb);
         assert!(verify_all_contained_cyclic(&cand, &req).is_ok());
         if cand.len() < best_len {
             best_len = cand.len();
             best_str = Some(cand);
         }
-        return BnbResult {
-            proven_optimal: true,
-            superstring: best_str,
-            best_len,
-            root_lb,
-            final_lb: root_lb,
-            nodes: 1,
-            ms: t0.elapsed().as_secs_f64() * 1000.0,
-        };
     }
 
     if best_len <= root_lb {
@@ -792,26 +729,103 @@ pub fn solve_exact_bnb_cyclic(
         };
     }
 
+    let mut root_fo = vec![NONE; n];
+    let mut root_fi = vec![NONE; n];
+    let mut root_forb = ForbBitset::new(n);
+    if best_len < usize::MAX {
+        if !apply_rc_fixing(
+            n,
+            &root_cost,
+            &root_u,
+            &root_v,
+            root_lb_i64,
+            best_len as i64,
+            &root_fo,
+            &root_fi,
+            &mut root_forb,
+            None,
+        ) || !propagate_constraints(n, &base_cost, &mut root_fo, &mut root_fi, &mut root_forb, None)
+        {
+            return BnbResult {
+                proven_optimal: true,
+                superstring: best_str,
+                best_len,
+                root_lb,
+                final_lb: best_len,
+                nodes: 1,
+                ms: t0.elapsed().as_secs_f64() * 1000.0,
+            };
+        }
+        let eff_root = |i: usize, j: usize| -> i64 {
+            if (root_fo[i] != NONE && root_fo[i] != j)
+                || (root_fi[j] != NONE && root_fi[j] != i)
+                || root_forb.get(i, j)
+            {
+                INF
+            } else {
+                root_cost[i][j]
+            }
+        };
+        let mut unm = Vec::new();
+        for i in 0..n {
+            let j = root_rm[i];
+            if eff_root(i, j) >= INF {
+                root_rm[i] = NONE;
+                root_cm[j] = NONE;
+                unm.push(i);
+            }
+        }
+        for ur in unm {
+            if !augment_one_row(n, ur, &eff_root, &mut root_rm, &mut root_cm, &mut root_u, &mut root_v) {
+                return BnbResult {
+                    proven_optimal: true,
+                    superstring: best_str,
+                    best_len,
+                    root_lb,
+                    final_lb: best_len,
+                    nodes: 1,
+                    ms: t0.elapsed().as_secs_f64() * 1000.0,
+                };
+            }
+        }
+        let rv: i64 = (0..n).map(|i| root_cost[i][root_rm[i]]).sum();
+        let dv: i64 = root_u.iter().sum::<i64>() + root_v.iter().sum::<i64>();
+        assert_eq!(rv, dv, "cyclic root resync dual mismatch");
+        root_lb_i64 = root_lb_i64.max(rv - root_rhs);
+        if root_lb_i64 as usize >= best_len {
+            return BnbResult {
+                proven_optimal: true,
+                superstring: best_str,
+                best_len,
+                root_lb,
+                final_lb: best_len,
+                nodes: 1,
+                ms: t0.elapsed().as_secs_f64() * 1000.0,
+            };
+        }
+    }
+
     let mut heap = BinaryHeap::new();
     let mut next_id = 1usize;
+    let init_cycles = decompose_cycles(&root_rm).len();
     heap.push(CycBnbNode {
-        lb: root_val,
+        lb: root_lb_i64,
+        cycles_cnt: init_cycles,
+        depth: 0,
         id: 0,
         row_match: root_rm,
         col_match: root_cm,
         u: root_u,
         v: root_v,
-        forced_out: vec![NONE; n],
-        forced_in: vec![NONE; n],
-        forbidden: Vec::new(),
+        forced_out: root_fo,
+        forced_in: root_fi,
+        forb: root_forb,
     });
 
     let mut nodes_explored = 1usize;
     let mut exhausted = true;
-    let mut forb_stamp = vec![0u32; n * n];
-    let mut cur_stamp = 0u32;
 
-    while let Some(node) = heap.pop() {
+    while let Some(mut node) = heap.pop() {
         if node.lb as usize >= best_len {
             break;
         }
@@ -821,83 +835,195 @@ pub fn solve_exact_bnb_cyclic(
             break;
         }
 
-        let cycles = decompose_cycles(&node.row_match);
-        let mut best_cyc_edges: Vec<(usize, usize)> = Vec::new();
-        let mut best_cyc_len = usize::MAX;
-        for cyc in &cycles {
-            let unfixed: Vec<(usize, usize)> = cyc
-                .iter()
-                .map(|&r| (r, node.row_match[r]))
-                .filter(|&(r, _)| node.forced_out[r] == NONE)
-                .collect();
-            if !unfixed.is_empty() && unfixed.len() < best_cyc_len {
-                best_cyc_len = unfixed.len();
-                best_cyc_edges = unfixed;
+        // Shallow-depth local Held-Karp tightening + reduced-cost fixing on popped node.
+        let mut branch_rm = node.row_match.clone();
+        let mut branch_u = node.u.clone();
+        let mut branch_v = node.v.clone();
+        let mut local_cost_owned: Option<Vec<Vec<i64>>> = None;
+
+        if node.depth >= 1 && n <= 120 && (nodes_explored <= 400 || node.depth <= 8) {
+            let (masked_base, _) = build_cut_matrix(
+                &base_cost,
+                &[],
+                Some(&node.forced_out),
+                Some(&node.forced_in),
+                Some(&node.forb),
+            );
+            let ub_opt = if best_len < usize::MAX { Some(best_len as i64) } else { None };
+            match lagrangean_subtour_dual(&masked_base, &[], &root_cuts, 8, ub_opt) {
+                None => continue,
+                Some(loc) => {
+                    if loc.best_lb > node.lb {
+                        node.lb = loc.best_lb;
+                    }
+                    if node.lb as usize >= best_len {
+                        continue;
+                    }
+                    if let Some(cyc) = extract_single_cycle(&loc.best_rm) {
+                        let cand = assemble_cyclic_order(&req, &cyc);
+                        assert!(verify_all_contained_cyclic(&cand, &req).is_ok());
+                        if cand.len() < best_len {
+                            best_len = cand.len();
+                            best_str = Some(cand);
+                        }
+                        if node.lb as usize >= best_len {
+                            continue;
+                        }
+                    }
+                    if best_len < usize::MAX {
+                        if !apply_rc_fixing(
+                            n,
+                            &loc.best_cost,
+                            &loc.best_u,
+                            &loc.best_v,
+                            loc.best_lb,
+                            best_len as i64,
+                            &node.forced_out,
+                            &node.forced_in,
+                            &mut node.forb,
+                            None,
+                        ) || !propagate_constraints(
+                            n,
+                            &base_cost,
+                            &mut node.forced_out,
+                            &mut node.forced_in,
+                            &mut node.forb,
+                            None,
+                        ) {
+                            continue;
+                        }
+                    }
+                    branch_rm = loc.best_rm;
+                    branch_u = loc.best_u;
+                    branch_v = loc.best_v;
+                    local_cost_owned = Some(loc.best_cost);
+                }
             }
         }
+
+        // Exact cut-slack resolution whenever `branch_rm` is already a valid tour with `node.lb < best_len`.
+        if let Some(cyc) = extract_single_cycle(&branch_rm) {
+            let cand = assemble_cyclic_order(&req, &cyc);
+            assert!(verify_all_contained_cyclic(&cand, &req).is_ok());
+            if cand.len() < best_len {
+                best_len = cand.len();
+                best_str = Some(cand);
+            }
+            if node.lb as usize >= best_len {
+                continue;
+            }
+            let mut loc_cuts = root_cuts.clone();
+            let mut fathomed = false;
+            loop {
+                if !drop_slack_cuts(&branch_rm, &mut loc_cuts, n) {
+                    fathomed = true;
+                    break;
+                }
+                let (c_loc, rhs_loc) = build_cut_matrix(
+                    &base_cost,
+                    &loc_cuts,
+                    Some(&node.forced_out),
+                    Some(&node.forced_in),
+                    Some(&node.forb),
+                );
+                let Some((v_loc, rm_loc, _, u_loc, vv_loc)) = hungarian_full(&c_loc) else {
+                    fathomed = true;
+                    break;
+                };
+                assert!(verify_ap_dual(&c_loc, &u_loc, &vv_loc, v_loc).is_ok());
+                node.lb = node.lb.max(v_loc - rhs_loc);
+                branch_rm = rm_loc;
+                branch_u = u_loc;
+                branch_v = vv_loc;
+                local_cost_owned = Some(c_loc);
+                if node.lb as usize >= best_len {
+                    fathomed = true;
+                    break;
+                }
+                if let Some(cyc2) = extract_single_cycle(&branch_rm) {
+                    let cand2 = assemble_cyclic_order(&req, &cyc2);
+                    assert!(verify_all_contained_cyclic(&cand2, &req).is_ok());
+                    if cand2.len() < best_len {
+                        best_len = cand2.len();
+                        best_str = Some(cand2);
+                    }
+                    if node.lb as usize >= best_len {
+                        fathomed = true;
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if fathomed {
+                continue;
+            }
+        }
+
+        let pick_mat = local_cost_owned.as_deref().unwrap_or(&root_cost);
+        let eff_pick = |i: usize, j: usize| -> i64 {
+            if (node.forced_out[i] != NONE && node.forced_out[i] != j)
+                || (node.forced_in[j] != NONE && node.forced_in[j] != i)
+                || node.forb.get(i, j)
+            {
+                INF
+            } else {
+                pick_mat[i][j]
+            }
+        };
+        let best_cyc_edges =
+            pick_branch_subtour(n, eff_pick, &branch_rm, &branch_u, &branch_v, &node.forced_out);
         if best_cyc_edges.is_empty() {
             continue;
         }
 
         let mut cur_forced_out = node.forced_out.clone();
         let mut cur_forced_in = node.forced_in.clone();
-        let mut cur_forbidden = node.forbidden.clone();
+        let mut cur_forb = node.forb.clone();
 
         for (t, &(forb_r, forb_c)) in best_cyc_edges.iter().enumerate() {
             if t > 0 {
                 let (pf_r, pf_c) = best_cyc_edges[t - 1];
-                if cur_forced_out[pf_r] != NONE || cur_forced_in[pf_c] != NONE {
+                if cur_forced_out[pf_r] != NONE
+                    || cur_forced_in[pf_c] != NONE
+                    || cur_forb.get(pf_r, pf_c)
+                {
                     break;
                 }
                 cur_forced_out[pf_r] = pf_c;
                 cur_forced_in[pf_c] = pf_r;
-
-                let mut head = pf_r;
-                let mut chain_len = 1usize;
-                while cur_forced_in[head] != NONE {
-                    head = cur_forced_in[head];
-                    chain_len += 1;
-                    if head == pf_c {
-                        break;
-                    }
-                }
-                let mut tail = pf_c;
-                while cur_forced_out[tail] != NONE && tail != head {
-                    tail = cur_forced_out[tail];
-                    chain_len += 1;
-                }
-                if head == tail {
-                    if chain_len < n {
-                        break;
-                    }
-                } else if chain_len + 1 < n {
-                    cur_forbidden.push((tail as u16, head as u16));
+                if !propagate_constraints(
+                    n,
+                    &base_cost,
+                    &mut cur_forced_out,
+                    &mut cur_forced_in,
+                    &mut cur_forb,
+                    None,
+                ) {
+                    break;
                 }
             }
 
-            let mut ch_forb = cur_forbidden.clone();
-            ch_forb.push((forb_r as u16, forb_c as u16));
-
-            cur_stamp = cur_stamp.wrapping_add(1);
-            if cur_stamp == 0 {
-                forb_stamp.fill(0);
-                cur_stamp = 1;
+            let mut ch_fo = cur_forced_out.clone();
+            let mut ch_fi = cur_forced_in.clone();
+            let mut ch_forb = cur_forb.clone();
+            if ch_fo[forb_r] == forb_c || ch_fi[forb_c] == forb_r {
+                continue;
             }
-            for &(fi, fj) in &ch_forb {
-                forb_stamp[fi as usize * n + fj as usize] = cur_stamp;
+            ch_forb.set(forb_r, forb_c);
+            if !propagate_constraints(n, &base_cost, &mut ch_fo, &mut ch_fi, &mut ch_forb, None) {
+                continue;
             }
 
             let eff_cost = |i: usize, j: usize| -> i64 {
-                if cur_forced_out[i] != NONE && cur_forced_out[i] != j {
-                    return INF;
+                if (ch_fo[i] != NONE && ch_fo[i] != j)
+                    || (ch_fi[j] != NONE && ch_fi[j] != i)
+                    || ch_forb.get(i, j)
+                {
+                    INF
+                } else {
+                    root_cost[i][j]
                 }
-                if cur_forced_in[j] != NONE && cur_forced_in[j] != i {
-                    return INF;
-                }
-                if forb_stamp[i * n + j] == cur_stamp {
-                    return INF;
-                }
-                base_cost[i][j]
             };
 
             let mut rm = node.row_match.clone();
@@ -929,7 +1055,7 @@ pub fn solve_exact_bnb_cyclic(
             let mut ch_val = 0i64;
             let mut dual_sum = 0i64;
             for i in 0..n {
-                ch_val += base_cost[i][rm[i]];
+                ch_val += root_cost[i][rm[i]];
                 dual_sum += u[i] + v[i];
                 for j in 0..n {
                     let c = eff_cost(i, j);
@@ -940,32 +1066,56 @@ pub fn solve_exact_bnb_cyclic(
             }
             assert_eq!(ch_val, dual_sum, "cyclic child AP primal != dual");
 
-            if ch_val as usize >= best_len {
+            let extra = one_step_subtour_lift(n, &[], &eff_cost, &rm, &u, &v);
+            let ch_lb = (ch_val - root_rhs + extra).max(node.lb);
+            if ch_lb as usize >= best_len {
                 continue;
             }
 
             if let Some(cyc) = extract_single_cycle(&rm) {
                 let cand = assemble_cyclic_order(&req, &cyc);
-                assert_eq!(cand.len(), ch_val as usize);
                 assert!(verify_all_contained_cyclic(&cand, &req).is_ok());
                 if cand.len() < best_len {
                     best_len = cand.len();
                     best_str = Some(cand);
                 }
-            } else {
-                heap.push(CycBnbNode {
-                    lb: ch_val,
-                    id: next_id,
-                    row_match: rm,
-                    col_match: cm,
-                    u,
-                    v,
-                    forced_out: cur_forced_out.clone(),
-                    forced_in: cur_forced_in.clone(),
-                    forbidden: ch_forb,
-                });
-                next_id += 1;
+                if ch_lb as usize >= best_len {
+                    continue;
+                }
             }
+
+            if best_len < usize::MAX {
+                if !apply_rc_fixing(
+                    n,
+                    &root_cost,
+                    &u,
+                    &v,
+                    ch_val - root_rhs,
+                    best_len as i64,
+                    &ch_fo,
+                    &ch_fi,
+                    &mut ch_forb,
+                    None,
+                ) {
+                    continue;
+                }
+            }
+
+            let cyc_cnt = decompose_cycles(&rm).len();
+            heap.push(CycBnbNode {
+                lb: ch_lb,
+                cycles_cnt: cyc_cnt,
+                depth: node.depth.saturating_add(1),
+                id: next_id,
+                row_match: rm,
+                col_match: cm,
+                u,
+                v,
+                forced_out: ch_fo,
+                forced_in: ch_fi,
+                forb: ch_forb,
+            });
+            next_id += 1;
         }
     }
 
@@ -1136,7 +1286,7 @@ pub fn certify_cyclic(
                 winner = "cc_patch_cyc";
             }
         }
-        // Fast exact integer Lagrangian Held-Karp subtour dual (n <= 200) when gap remains.
+        // Fast exact integer Lagrangian Held-Karp subtour dual + HK-guided primal patching (n <= 200).
         if best_w.len() > lb && n <= 200 {
             let mut base_cost = vec![vec![INF; n]; n];
             for i in 0..n {
@@ -1147,34 +1297,80 @@ pub fn certify_cyclic(
                     }
                 }
             }
-            let hk_lb = lagrangean_subtour_dual_lb(&base_cost, &[], 20) as usize;
-            if hk_lb > lb {
-                lb = hk_lb;
-                lb_source = "HK_dual_cyc";
+            if let Some(hk) = lagrangean_subtour_dual(&base_cost, &[], &[], 40, Some(best_w.len() as i64)) {
+                let hk_lb = hk.best_lb.max(0) as usize;
+                if hk_lb > lb {
+                    lb = hk_lb;
+                    lb_source = "HK_dual_cyc";
+                }
+                if best_w.len() > lb {
+                    // Try patching the Held-Karp cycle cover + reduced-cost greedy tour + cyclic Or-Opt.
+                    let patched_hk = patch_cycles_closed(&req, &ov, &adj, &hk.best_rm);
+                    let imp1 = cyclic_or_opt(&req, &ov, &patched_hk, 15);
+                    let cand1 = assemble_cyclic_order(&req, &imp1);
+                    if cand1.len() < best_w.len() {
+                        best_w = cand1;
+                        winner = "hk_patch_cyc";
+                    }
+                    if best_w.len() > lb {
+                        let g_hk = hk_guided_cyclic_tour(n, &base_cost, &hk.best_cost, &hk.best_u, &hk.best_v);
+                        let imp2 = cyclic_or_opt(&req, &ov, &g_hk, 15);
+                        let cand2 = assemble_cyclic_order(&req, &imp2);
+                        if cand2.len() < best_w.len() {
+                            best_w = cand2;
+                            winner = "hk_greedy_cyc";
+                        }
+                    }
+                }
             }
         }
     }
 
-    // Stage 4: Optional exact depot-free Carpaneto-Toth Cyclic ATSP BnB (n <= 400).
+    // Stage 4: Optional exact pure-Rust Sparse Branch-and-Cut MILP (|E_+| <= 600) with
+    // exact i128 dual certification, falling back to depot-free HK-BnB (n <= 400).
     let mut bnb_nodes = 0usize;
     let mut bnb_ms = 0.0;
     if use_exact && best_w.len() > lb && n <= 400 {
-        let bnb = solve_exact_bnb_cyclic(&req, Some(&best_w), 50_000, 10_000.0);
-        bnb_nodes = bnb.nodes;
-        bnb_ms = bnb.ms;
-        if let Some(sup) = bnb.superstring {
-            if sup.len() < best_w.len() {
-                best_w = sup;
-                winner = "exact_bnb_cyc";
+        let mut solved_opt = false;
+        if let Some(milp) =
+            crate::milp::solve_exact_milp_cyclic(&req, Some(&best_w), 600, 10_000, 10_000.0)
+        {
+            bnb_nodes += milp.nodes;
+            bnb_ms += milp.ms;
+            if let Some(sup) = milp.superstring {
+                if sup.len() < best_w.len() {
+                    best_w = sup;
+                    winner = "exact_milp_cyc";
+                }
             }
+            if milp.final_lb > lb {
+                lb = milp.final_lb;
+                lb_source = if milp.proven_optimal {
+                    "exact_milp_cyc"
+                } else {
+                    "milp_cyc_dual_lb"
+                };
+            }
+            solved_opt = milp.proven_optimal || best_w.len() == lb;
         }
-        if bnb.final_lb > lb {
-            lb = bnb.final_lb;
-            lb_source = if bnb.proven_optimal {
-                "exact_bnb_cyc"
-            } else {
-                "bnb_cyc_dual_lb"
-            };
+        if !solved_opt && best_w.len() > lb {
+            let bnb = solve_exact_bnb_cyclic(&req, Some(&best_w), 50_000, 5_000.0);
+            bnb_nodes += bnb.nodes;
+            bnb_ms += bnb.ms;
+            if let Some(sup) = bnb.superstring {
+                if sup.len() < best_w.len() {
+                    best_w = sup;
+                    winner = "exact_bnb_cyc";
+                }
+            }
+            if bnb.final_lb > lb {
+                lb = bnb.final_lb;
+                lb_source = if bnb.proven_optimal {
+                    "exact_bnb_cyc"
+                } else {
+                    "bnb_cyc_dual_lb"
+                };
+            }
         }
     }
 
@@ -1304,7 +1500,7 @@ fn build_doubled_overlaps(req: &[Vec<u8>]) -> (Vec<Vec<u8>>, Vec<u32>, Vec<Vec<(
     (all_2n, ov2, adj)
 }
 
-fn assemble_rc_order(all_2n: &[Vec<u8>], order_2n: &[usize]) -> Vec<u8> {
+pub(crate) fn assemble_rc_order(all_2n: &[Vec<u8>], order_2n: &[usize]) -> Vec<u8> {
     if order_2n.is_empty() {
         return Vec::new();
     }
@@ -1591,114 +1787,81 @@ fn build_rc_2depot_cost(n: usize, all_2n: &[Vec<u8>], ov2: &[u32]) -> Vec<Vec<i6
     cost
 }
 
-#[inline]
-fn flip_rc_node(x: usize, n: usize) -> usize {
-    if x == 0 {
-        1
-    } else if x == 1 {
-        0
-    } else if x < 2 + n {
-        x + n
-    } else {
-        x - n
+/// Build the depot-free `2n x 2n` cyclic cost matrix `cyc2` for DNA SCS-RC:
+/// `cyc2[u][flip(u)] = |V[u]|`, `cyc2[u][v] = |V[u]| - ov(V[u], V[v])` (`u != v`).
+/// Every valid DNA-RC superstring `W` induces a canonical mirror-symmetric single Hamiltonian
+/// cycle `u_1 -> ... -> u_n -> flip(u_n) -> ... -> flip(u_1) -> u_1` of exact cost `2 * |W|`
+/// using exactly 2 flip-edges `(u_n, flip(u_n))` and `(flip(u_1), u_1)`.
+fn build_rc_cyc2_cost(n: usize, all_2n: &[Vec<u8>], ov2: &[u32]) -> Vec<Vec<i64>> {
+    let m = 2 * n;
+    let mut cyc2 = vec![vec![INF; m]; m];
+    for u in 0..m {
+        let lu = all_2n[u].len() as i64;
+        for v in 0..m {
+            if u == v {
+                continue;
+            }
+            if (u % n) == (v % n) {
+                cyc2[u][v] = lu;
+            } else {
+                cyc2[u][v] = lu - (ov2[u * m + v] as i64);
+            }
+        }
     }
+    cyc2
 }
 
-#[inline]
-fn mirror_rc_edge(u: usize, v: usize, n: usize) -> (usize, usize) {
-    (flip_rc_node(v, n), flip_rc_node(u, n))
-}
-
-/// Inspects a 2-depot assignment `row_match` on `2n + 2` vertices:
-///   - `Ok((ord_a, ord_b))` if it is a valid symmetric pair of depot paths with no subtours
-///     and no pair `{i, n+i}` in the same depot path,
-///   - `Err(branch_edges)` returning either the smallest non-depot subtour OR a minimal
-///     conflict segment between `i` and `flip(i)` inside one depot path.
-fn inspect_rc_solution(
+/// Inspect a `2n x 2n` assignment `row_match` on `cyc2` for DNA SCS-RC:
+///   - `Ok((ord_a, ord_b))` if `row_match` is a single Hamiltonian cycle with exactly 2 flip-edges
+///     splitting it into two pair-disjoint DNA-RC read orders `ord_a` and `ord_b` (with
+///     `|assemble(ord_a)| + |assemble(ord_b)| == base_cost(row_match)`),
+///   - `Err(branch_edges)` returning either:
+///     1. the best unfixed subtour (`cycles.len() > 1`),
+///     2. `3 - forced_flips` unfixed flip-edges when `>= 3` flip-edges appear, or
+///     3. the shortest unfixed non-flip conflict path `x -> ... -> flip(x)` (`r >= 2`) when
+///        `<= 1` flip-edges appear or a half-path contains both `x` and `flip(x)`.
+fn inspect_cyc2_rc_solution<F>(
     row_match: &[usize],
     forced_out: &[usize],
+    u: &[i64],
+    v: &[i64],
+    eff_cost: F,
     n: usize,
-) -> Result<(Vec<usize>, Vec<usize>), Vec<(usize, usize)>> {
+) -> Result<(Vec<usize>, Vec<usize>), Vec<(usize, usize)>>
+where
+    F: Fn(usize, usize) -> i64,
+{
+    let m = 2 * n;
     let cycles = decompose_cycles(row_match);
-
-    // 1. Check for non-depot subtours first (prefer smallest unfixed subtour).
-    let mut best_subtour: Vec<(usize, usize)> = Vec::new();
-    let mut best_sub_len = usize::MAX;
-    for cyc in &cycles {
-        if cyc.contains(&0) || cyc.contains(&1) {
-            continue;
-        }
-        let unfixed: Vec<(usize, usize)> = cyc
-            .iter()
-            .map(|&r| (r, row_match[r]))
-            .filter(|&(r, _)| forced_out[r] == NONE)
-            .collect();
-        if !unfixed.is_empty() && unfixed.len() < best_sub_len {
-            best_sub_len = unfixed.len();
-            best_subtour = unfixed;
-        }
-    }
-    if !best_subtour.is_empty() {
-        return Err(best_subtour);
+    if cycles.len() > 1 {
+        let sub = pick_branch_subtour(m, eff_cost, row_match, u, v, forced_out);
+        return Err(sub);
     }
 
-    // 2. Check if 0 and 1 lie in the same cycle (single combined cycle visiting both depots)
-    //    or if a cycle has no unfixed subtour edges.
-    if cycles.len() != 2 {
-        // Both depots are in one cycle (or a forced subtour exists): find shortest segment
-        // connecting depot 0 to depot 1 or a forced subtour.
-        let mut path_edges = Vec::new();
-        let mut cur = 0usize;
-        let mut seen = vec![false; row_match.len()];
-        while !seen[cur] {
-            seen[cur] = true;
-            let nxt = row_match[cur];
-            if forced_out[cur] == NONE {
-                path_edges.push((cur, nxt));
-            }
-            cur = nxt;
-            if cur == 1 {
-                break;
-            }
+    // Extract single cycle `ord` of length `m`.
+    let ord = extract_single_cycle(row_match).ok_or_else(Vec::new)?;
+    let mut flip_pos = Vec::new();
+    for k in 0..m {
+        let a = ord[k];
+        let b = ord[(k + 1) % m];
+        if b == (a + n) % m {
+            flip_pos.push(k);
         }
-        if !path_edges.is_empty() {
-            return Err(path_edges);
-        }
-        return Err(Vec::new());
     }
 
-    // 3. Extract the two depot paths `ord_a` (from 0) and `ord_b` (from 1).
-    let extract_from = |depot: usize| -> Vec<usize> {
-        let mut ord = Vec::new();
-        let mut cur = row_match[depot];
-        while cur != depot {
-            ord.push(cur);
-            cur = row_match[cur];
-        }
-        ord
-    };
-    let ord_a = extract_from(0);
-    let ord_b = extract_from(1);
-    if ord_a.contains(&1) || ord_b.contains(&0) {
-        return Err(Vec::new());
-    }
-
-    // 4. Check for any same-pair conflict `{i, flip(i)}` inside `ord_a` or `ord_b`.
-    let find_conflict = |ord: &[usize]| -> Option<Vec<(usize, usize)>> {
+    let find_shortest_conflict_in_path = |path: &[usize]| -> Option<Vec<(usize, usize)>> {
         let mut pos_of = vec![NONE; n];
         let mut best_seg: Option<Vec<(usize, usize)>> = None;
-        for (idx, &node) in ord.iter().enumerate() {
-            let pid = (node - 2) % n;
+        for (idx, &node) in path.iter().enumerate() {
+            let pid = node % n;
             if pos_of[pid] != NONE {
                 let p0 = pos_of[pid];
                 let seg: Vec<(usize, usize)> = (p0..idx)
-                    .map(|k| (ord[k], ord[k + 1]))
+                    .map(|k| (path[k], path[k + 1]))
                     .filter(|&(r, _)| forced_out[r] == NONE)
                     .collect();
-                if !seg.is_empty() {
-                    if best_seg.as_ref().map_or(true, |b| seg.len() < b.len()) {
-                        best_seg = Some(seg);
-                    }
+                if !seg.is_empty() && best_seg.as_ref().map_or(true, |b| seg.len() < b.len()) {
+                    best_seg = Some(seg);
                 }
             } else {
                 pos_of[pid] = idx;
@@ -1707,20 +1870,220 @@ fn inspect_rc_solution(
         best_seg
     };
 
-    if let Some(seg) = find_conflict(&ord_a).or_else(|| find_conflict(&ord_b)) {
-        return Err(seg);
+    if flip_pos.len() >= 3 {
+        let mut forced_flips = 0usize;
+        for x in 0..m {
+            if forced_out[x] == (x + n) % m {
+                forced_flips += 1;
+            }
+        }
+        let need = 3usize.saturating_sub(forced_flips);
+        let mut edges = Vec::new();
+        for &k in &flip_pos {
+            let a = ord[k];
+            let b = ord[(k + 1) % m];
+            if forced_out[a] == NONE {
+                edges.push((a, b));
+                if edges.len() == need {
+                    break;
+                }
+            }
+        }
+        return Err(edges);
     }
-    if ord_a.len() != n || ord_b.len() != n {
+
+    if flip_pos.len() == 2 {
+        let p0 = flip_pos[0];
+        let p1 = flip_pos[1];
+        let mut path1 = Vec::new();
+        let mut idx = (p0 + 1) % m;
+        loop {
+            path1.push(ord[idx]);
+            if idx == p1 {
+                break;
+            }
+            idx = (idx + 1) % m;
+        }
+        let mut path2 = Vec::new();
+        let mut idx2 = (p1 + 1) % m;
+        loop {
+            path2.push(ord[idx2]);
+            if idx2 == p0 {
+                break;
+            }
+            idx2 = (idx2 + 1) % m;
+        }
+
+        if let Some(seg) =
+            find_shortest_conflict_in_path(&path1).or_else(|| find_shortest_conflict_in_path(&path2))
+        {
+            return Err(seg);
+        }
+        if path1.len() == n && path2.len() == n {
+            return Ok((path1, path2));
+        }
         return Err(Vec::new());
     }
 
-    Ok((
-        ord_a.into_iter().map(|x| x - 2).collect(),
-        ord_b.into_iter().map(|x| x - 2).collect(),
-    ))
+    if flip_pos.len() == 1 {
+        let start = (flip_pos[0] + 1) % m;
+        let path: Vec<usize> = (0..m).map(|t| ord[(start + t) % m]).collect();
+        return Err(find_shortest_conflict_in_path(&path).unwrap_or_default());
+    }
+
+    // 0 flip-edges: find shortest forward non-flip arc ord[a] -> ... -> ord[b] with ord[b] == flip(ord[a]).
+    let mut pos_in_ord = vec![0usize; m];
+    for (idx, &node) in ord.iter().enumerate() {
+        pos_in_ord[node] = idx;
+    }
+    let mut best_seg: Option<Vec<(usize, usize)>> = None;
+    for a in 0..m {
+        let node_a = ord[a];
+        let b = pos_in_ord[(node_a + n) % m];
+        let dist = (b + m - a) % m;
+        if dist >= 2 && best_seg.as_ref().map_or(true, |s| dist <= s.len() + 2) {
+            let mut seg = Vec::new();
+            for t in 0..dist {
+                let r = ord[(a + t) % m];
+                let c = ord[(a + t + 1) % m];
+                if forced_out[r] == NONE {
+                    seg.push((r, c));
+                }
+            }
+            if !seg.is_empty() && best_seg.as_ref().map_or(true, |s| seg.len() < s.len()) {
+                best_seg = Some(seg);
+            }
+        }
+    }
+    Err(best_seg.unwrap_or_default())
 }
 
-/// Pure-Rust exact symmetric doubled-graph Carpaneto-Toth Branch-and-Bound for DNA SCS-RC.
+/// Reduced-cost-guided doubled-graph greedy for DNA SCS-RC: prefers low Held-Karp reduced cost
+/// `hk_cost[u][v] - u[u] - v[v]` (tie-breaking by max overlap), producing a valid `n`-read RC order.
+fn hk_guided_rc_order(
+    n: usize,
+    ov2: &[u32],
+    hk_cost: &[Vec<i64>],
+    u: &[i64],
+    v: &[i64],
+) -> Vec<usize> {
+    let m = 2 * n;
+    let mut edges: Vec<(i64, Reverse<u32>, usize, usize)> = Vec::with_capacity(m * (m - 2));
+    for a in 0..m {
+        for b in 0..m {
+            if (a % n) != (b % n) && hk_cost[a][b] < INF {
+                let rc = hk_cost[a][b] - u[a] - v[b];
+                edges.push((rc, Reverse(ov2[a * m + b]), a, b));
+            }
+        }
+    }
+    edges.sort_unstable();
+
+    let mut next_of = vec![NONE; m];
+    let mut prev_of = vec![NONE; m];
+    let mut head_of: Vec<usize> = (0..m).collect();
+    let mut tail_of: Vec<usize> = (0..m).collect();
+    let mut used_pair = vec![false; n];
+    let mut chain_pairs: Vec<Vec<usize>> = (0..m).map(|x| vec![x % n]).collect();
+
+    let merge_pair = |a: usize,
+                      b: usize,
+                      next_of: &mut [usize],
+                      prev_of: &mut [usize],
+                      head_of: &mut [usize],
+                      tail_of: &mut [usize],
+                      chain_pairs: &mut [Vec<usize>]| {
+        let ha = head_of[a];
+        let tb = tail_of[b];
+        let hb = head_of[b];
+        next_of[a] = b;
+        prev_of[b] = a;
+        let mut moved = std::mem::take(&mut chain_pairs[hb]);
+        chain_pairs[ha].append(&mut moved);
+        let mut cur = ha;
+        while cur != NONE {
+            head_of[cur] = ha;
+            tail_of[cur] = tb;
+            cur = next_of[cur];
+        }
+    };
+
+    for &(_, _, a, b) in &edges {
+        if next_of[a] != NONE || prev_of[b] != NONE {
+            continue;
+        }
+        let ha = head_of[a];
+        let hb = head_of[b];
+        if ha == hb {
+            continue;
+        }
+        // Check that merging chain(a) and chain(b) does not include both i and n+i in one chain.
+        let mut conflict = false;
+        for &p in &chain_pairs[ha] {
+            used_pair[p] = true;
+        }
+        for &p in &chain_pairs[hb] {
+            if used_pair[p] {
+                conflict = true;
+                break;
+            }
+        }
+        for &p in &chain_pairs[ha] {
+            used_pair[p] = false;
+        }
+        if conflict {
+            continue;
+        }
+        // Merge (a -> b) AND its symmetric mirror (flip(b) -> flip(a)).
+        let ma = (b + n) % m;
+        let mb = (a + n) % m;
+        if next_of[ma] != NONE || prev_of[mb] != NONE || head_of[ma] == head_of[mb] {
+            continue;
+        }
+        merge_pair(a, b, &mut next_of, &mut prev_of, &mut head_of, &mut tail_of, &mut chain_pairs);
+        if (ma, mb) != (a, b) {
+            merge_pair(
+                ma,
+                mb,
+                &mut next_of,
+                &mut prev_of,
+                &mut head_of,
+                &mut tail_of,
+                &mut chain_pairs,
+            );
+        }
+    }
+
+    // Collect one representative chain per pair (preferring longer chains first).
+    let mut heads: Vec<(Reverse<usize>, usize)> = (0..m)
+        .filter(|&x| prev_of[x] == NONE)
+        .map(|x| (Reverse(chain_pairs[x].len()), x))
+        .collect();
+    heads.sort_unstable();
+
+    let mut chosen = vec![false; n];
+    let mut order = Vec::with_capacity(n);
+    for &(_, h) in &heads {
+        if chain_pairs[h].iter().any(|&p| chosen[p]) {
+            continue;
+        }
+        let mut cur = h;
+        while cur != NONE {
+            chosen[cur % n] = true;
+            order.push(cur);
+            cur = next_of[cur];
+        }
+    }
+    for i in 0..n {
+        if !chosen[i] {
+            order.push(i);
+        }
+    }
+    order
+}
+
+/// Pure-Rust exact symmetric depot-free Held-Karp Lagrangian Branch-and-Bound (`HK-BnB`)
+/// for DNA SCS-RC on `cyc2` (`2n x 2n`, zero depot-slack degeneracy).
 /// Always returns an exact integer dual-verified lower bound `final_lb <= OPT_RC`.
 pub fn solve_exact_bnb_rc(
     raw_reads: &[Vec<u8>],
@@ -1756,17 +2119,9 @@ pub fn solve_exact_bnb_rc(
     }
 
     let (all_2n, ov2, _) = build_doubled_overlaps(&req);
-    let dim = 2 * n + 2;
-    assert!(dim <= u16::MAX as usize);
-    let base_cost = build_rc_2depot_cost(n, &all_2n, &ov2);
-
-    let (root_val, root_rm, root_cm, root_u, root_v) =
-        hungarian_full(&base_cost).expect("RC root 2-depot AP infeasible");
-    assert!(
-        verify_ap_dual(&base_cost, &root_u, &root_v, root_val).is_ok(),
-        "RC root AP dual failed"
-    );
-    let root_lb = ((root_val + 1) / 2) as usize;
+    let m = 2 * n;
+    assert!(m <= u16::MAX as usize);
+    let base_cost = build_rc_cyc2_cost(n, &all_2n, &ov2);
 
     let (mut best_len, mut best_str) = if let Some(w) = initial_witness {
         verify_all_contained_rc(w, &req)?;
@@ -1775,8 +2130,34 @@ pub fn solve_exact_bnb_rc(
         (usize::MAX, None)
     };
 
-    let empty_forced = vec![NONE; dim];
-    if let Ok((ord_a, ord_b)) = inspect_rc_solution(&root_rm, &empty_forced, n) {
+    let hk_iters = if n <= 150 { 50 } else { 15 };
+    let ub_opt = if best_len < usize::MAX {
+        Some((2 * best_len - 1) as i64)
+    } else {
+        None
+    };
+    let hk = lagrangean_subtour_dual(&base_cost, &[], &[], hk_iters, ub_opt)
+        .expect("RC root HK infeasible");
+
+    let root_cuts = hk.best_cuts;
+    let root_cost = hk.best_cost;
+    let root_rhs = hk.best_rhs;
+    let mut root_lb_i64 = hk.best_lb;
+    let root_lb = ((root_lb_i64.max(0) + 1) / 2) as usize;
+    let mut root_rm = hk.best_rm;
+    let mut root_cm = hk.best_cm;
+    let mut root_u = hk.best_u;
+    let mut root_v = hk.best_v;
+
+    let empty_forced = vec![NONE; m];
+    if let Ok((ord_a, ord_b)) = inspect_cyc2_rc_solution(
+        &root_rm,
+        &empty_forced,
+        &root_u,
+        &root_v,
+        |i, j| root_cost[i][j],
+        n,
+    ) {
         let wa = assemble_rc_order(&all_2n, &ord_a);
         let wb = assemble_rc_order(&all_2n, &ord_b);
         let cand = if wa.len() <= wb.len() { wa } else { wb };
@@ -1785,15 +2166,6 @@ pub fn solve_exact_bnb_rc(
             best_len = cand.len();
             best_str = Some(cand);
         }
-        return Ok(BnbResult {
-            proven_optimal: true,
-            superstring: best_str,
-            best_len,
-            root_lb,
-            final_lb: root_lb,
-            nodes: 1,
-            ms: t0.elapsed().as_secs_f64() * 1000.0,
-        });
     }
 
     if best_len <= root_lb {
@@ -1809,27 +2181,104 @@ pub fn solve_exact_bnb_rc(
         });
     }
 
+    let mut root_fo = vec![NONE; m];
+    let mut root_fi = vec![NONE; m];
+    let mut root_forb = ForbBitset::new(m);
+    if best_len < usize::MAX {
+        if !apply_rc_fixing(
+            m,
+            &root_cost,
+            &root_u,
+            &root_v,
+            root_lb_i64,
+            (2 * best_len - 1) as i64,
+            &root_fo,
+            &root_fi,
+            &mut root_forb,
+            Some(n),
+        ) || !propagate_constraints(m, &base_cost, &mut root_fo, &mut root_fi, &mut root_forb, Some(n))
+        {
+            return Ok(BnbResult {
+                proven_optimal: true,
+                superstring: best_str,
+                best_len,
+                root_lb,
+                final_lb: best_len,
+                nodes: 1,
+                ms: t0.elapsed().as_secs_f64() * 1000.0,
+            });
+        }
+        let eff_root = |i: usize, j: usize| -> i64 {
+            if (root_fo[i] != NONE && root_fo[i] != j)
+                || (root_fi[j] != NONE && root_fi[j] != i)
+                || root_forb.get(i, j)
+            {
+                INF
+            } else {
+                root_cost[i][j]
+            }
+        };
+        let mut unm = Vec::new();
+        for i in 0..m {
+            let j = root_rm[i];
+            if eff_root(i, j) >= INF {
+                root_rm[i] = NONE;
+                root_cm[j] = NONE;
+                unm.push(i);
+            }
+        }
+        for ur in unm {
+            if !augment_one_row(m, ur, &eff_root, &mut root_rm, &mut root_cm, &mut root_u, &mut root_v) {
+                return Ok(BnbResult {
+                    proven_optimal: true,
+                    superstring: best_str,
+                    best_len,
+                    root_lb,
+                    final_lb: best_len,
+                    nodes: 1,
+                    ms: t0.elapsed().as_secs_f64() * 1000.0,
+                });
+            }
+        }
+        let rv: i64 = (0..m).map(|i| root_cost[i][root_rm[i]]).sum();
+        let dv: i64 = root_u.iter().sum::<i64>() + root_v.iter().sum::<i64>();
+        assert_eq!(rv, dv, "RC root resync dual mismatch");
+        root_lb_i64 = root_lb_i64.max(rv - root_rhs);
+        if ((root_lb_i64.max(0) + 1) / 2) as usize >= best_len {
+            return Ok(BnbResult {
+                proven_optimal: true,
+                superstring: best_str,
+                best_len,
+                root_lb,
+                final_lb: best_len,
+                nodes: 1,
+                ms: t0.elapsed().as_secs_f64() * 1000.0,
+            });
+        }
+    }
+
     let mut heap = BinaryHeap::new();
     let mut next_id = 1usize;
+    let init_cycles = decompose_cycles(&root_rm).len();
     heap.push(CycBnbNode {
-        lb: root_val,
+        lb: root_lb_i64,
+        cycles_cnt: init_cycles,
+        depth: 0,
         id: 0,
         row_match: root_rm,
         col_match: root_cm,
         u: root_u,
         v: root_v,
-        forced_out: vec![NONE; dim],
-        forced_in: vec![NONE; dim],
-        forbidden: Vec::new(),
+        forced_out: root_fo,
+        forced_in: root_fi,
+        forb: root_forb,
     });
 
     let mut nodes_explored = 1usize;
     let mut exhausted = true;
-    let mut forb_stamp = vec![0u32; dim * dim];
-    let mut cur_stamp = 0u32;
 
-    while let Some(node) = heap.pop() {
-        if ((node.lb + 1) / 2) as usize >= best_len {
+    while let Some(mut node) = heap.pop() {
+        if ((node.lb.max(0) + 1) / 2) as usize >= best_len {
             break;
         }
         if nodes_explored >= max_nodes || t0.elapsed().as_secs_f64() * 1000.0 >= time_limit_ms {
@@ -1838,42 +2287,154 @@ pub fn solve_exact_bnb_rc(
             break;
         }
 
-        let branch_edges = match inspect_rc_solution(&node.row_match, &node.forced_out, n) {
-            Ok((ord_a, ord_b)) => {
-                let wa = assemble_rc_order(&all_2n, &ord_a);
-                let wb = assemble_rc_order(&all_2n, &ord_b);
-                let cand = if wa.len() <= wb.len() { wa } else { wb };
-                verify_all_contained_rc(&cand, &req)?;
-                if cand.len() < best_len {
-                    best_len = cand.len();
-                    best_str = Some(cand);
+        let mut branch_rm = node.row_match.clone();
+        let mut branch_u = node.u.clone();
+        let mut branch_v = node.v.clone();
+        let mut local_cost_owned: Option<Vec<Vec<i64>>> = None;
+
+        // Shallow-depth local Held-Karp tightening + RC fixing + constraint propagation.
+        if node.depth >= 1 && m <= 140 && (nodes_explored <= 300 || node.depth <= 6) {
+            let (masked_base, _) = build_cut_matrix(
+                &base_cost,
+                &[],
+                Some(&node.forced_out),
+                Some(&node.forced_in),
+                Some(&node.forb),
+            );
+            let ub_loc = if best_len < usize::MAX {
+                Some((2 * best_len - 1) as i64)
+            } else {
+                None
+            };
+            match lagrangean_subtour_dual(&masked_base, &[], &root_cuts, 8, ub_loc) {
+                None => continue,
+                Some(loc) => {
+                    if loc.best_lb > node.lb {
+                        node.lb = loc.best_lb;
+                    }
+                    if ((node.lb.max(0) + 1) / 2) as usize >= best_len {
+                        continue;
+                    }
+                    if best_len < usize::MAX {
+                        if !apply_rc_fixing(
+                            m,
+                            &loc.best_cost,
+                            &loc.best_u,
+                            &loc.best_v,
+                            loc.best_lb,
+                            (2 * best_len - 1) as i64,
+                            &node.forced_out,
+                            &node.forced_in,
+                            &mut node.forb,
+                            Some(n),
+                        ) || !propagate_constraints(
+                            m,
+                            &base_cost,
+                            &mut node.forced_out,
+                            &mut node.forced_in,
+                            &mut node.forb,
+                            Some(n),
+                        ) {
+                            continue;
+                        }
+                    }
+                    branch_rm = loc.best_rm;
+                    branch_u = loc.best_u;
+                    branch_v = loc.best_v;
+                    local_cost_owned = Some(loc.best_cost);
                 }
-                continue;
             }
-            Err(edges) => edges,
-        };
-        if branch_edges.is_empty() {
+        }
+
+        // Inspect solution and resolve cut-slack if `branch_rm` is already a valid RC tour.
+        let branch_edges: Vec<(usize, usize)>;
+        let mut fathomed = false;
+        let mut loc_cuts_opt: Option<Vec<(Vec<u16>, i64)>> = None;
+        loop {
+            let pick_mat = local_cost_owned.as_deref().unwrap_or(&root_cost);
+            let eff_pick = |i: usize, j: usize| -> i64 {
+                if (node.forced_out[i] != NONE && node.forced_out[i] != j)
+                    || (node.forced_in[j] != NONE && node.forced_in[j] != i)
+                    || node.forb.get(i, j)
+                {
+                    INF
+                } else {
+                    pick_mat[i][j]
+                }
+            };
+            match inspect_cyc2_rc_solution(
+                &branch_rm,
+                &node.forced_out,
+                &branch_u,
+                &branch_v,
+                eff_pick,
+                n,
+            ) {
+                Ok((ord_a, ord_b)) => {
+                    let wa = assemble_rc_order(&all_2n, &ord_a);
+                    let wb = assemble_rc_order(&all_2n, &ord_b);
+                    let cand = if wa.len() <= wb.len() { wa } else { wb };
+                    verify_all_contained_rc(&cand, &req)?;
+                    if cand.len() < best_len {
+                        best_len = cand.len();
+                        best_str = Some(cand);
+                    }
+                    if ((node.lb.max(0) + 1) / 2) as usize >= best_len {
+                        fathomed = true;
+                        branch_edges = Vec::new();
+                        break;
+                    }
+                    let loc_cuts = loc_cuts_opt.get_or_insert_with(|| root_cuts.clone());
+                    if !drop_slack_cuts(&branch_rm, loc_cuts, m) {
+                        fathomed = true;
+                        branch_edges = Vec::new();
+                        break;
+                    }
+                    let (c_loc, rhs_loc) = build_cut_matrix(
+                        &base_cost,
+                        loc_cuts,
+                        Some(&node.forced_out),
+                        Some(&node.forced_in),
+                        Some(&node.forb),
+                    );
+                    let Some((v_loc, rm_loc, _, u_loc, vv_loc)) = hungarian_full(&c_loc) else {
+                        fathomed = true;
+                        branch_edges = Vec::new();
+                        break;
+                    };
+                    assert!(verify_ap_dual(&c_loc, &u_loc, &vv_loc, v_loc).is_ok());
+                    node.lb = node.lb.max(v_loc - rhs_loc);
+                    branch_rm = rm_loc;
+                    branch_u = u_loc;
+                    branch_v = vv_loc;
+                    local_cost_owned = Some(c_loc);
+                    if ((node.lb.max(0) + 1) / 2) as usize >= best_len {
+                        fathomed = true;
+                        branch_edges = Vec::new();
+                        break;
+                    }
+                }
+                Err(edges) => {
+                    branch_edges = edges;
+                    break;
+                }
+            }
+        }
+        if fathomed || branch_edges.is_empty() {
             continue;
         }
 
         let mut cur_forced_out = node.forced_out.clone();
         let mut cur_forced_in = node.forced_in.clone();
-        let mut cur_forbidden = node.forbidden.clone();
-
-        // Track forbidden edges in a fast local set so mirror checks stay exact.
-        let mut cur_forb_set: HashSet<(usize, usize)> = cur_forbidden
-            .iter()
-            .map(|&(a, b)| (a as usize, b as usize))
-            .collect();
+        let mut cur_forb = node.forb.clone();
 
         for (t, &(forb_r, forb_c)) in branch_edges.iter().enumerate() {
             if t > 0 {
-                // Force previous edge AND its RC mirror (exact symmetry of (T, rc(T))).
                 let (pf_r, pf_c) = branch_edges[t - 1];
-                let (mf_r, mf_c) = mirror_rc_edge(pf_r, pf_c, n);
+                let (mf_r, mf_c) = ((pf_c + n) % m, (pf_r + n) % m);
                 let mut ok_force = true;
                 for &(fr, fc) in &[(pf_r, pf_c), (mf_r, mf_c)] {
-                    if cur_forb_set.contains(&(fr, fc)) {
+                    if cur_forb.get(fr, fc) {
                         ok_force = false;
                         break;
                     }
@@ -1888,84 +2449,43 @@ pub fn solve_exact_bnb_rc(
                     cur_forced_out[fr] = fc;
                     cur_forced_in[fc] = fr;
                 }
-                if !ok_force {
+                if !ok_force
+                    || !propagate_constraints(
+                        m,
+                        &base_cost,
+                        &mut cur_forced_out,
+                        &mut cur_forced_in,
+                        &mut cur_forb,
+                        Some(n),
+                    )
+                {
                     break;
                 }
-                // Check forced chain from pf_r -> pf_c does not form an illegal subtour or
-                // pair conflict.
-                let mut head = pf_r;
-                let mut chain_len = 1usize;
-                let mut hit_cycle = false;
-                while cur_forced_in[head] != NONE {
-                    head = cur_forced_in[head];
-                    chain_len += 1;
-                    if head == pf_c {
-                        hit_cycle = true;
-                        break;
-                    }
-                }
-                if hit_cycle {
-                    // Valid cycle must contain a depot and have length n + 1.
-                    let mut has_depot = false;
-                    let mut x = pf_r;
-                    for _ in 0..chain_len {
-                        if x < 2 {
-                            has_depot = true;
-                        }
-                        x = cur_forced_out[x];
-                    }
-                    if !has_depot || chain_len != n + 1 {
-                        break;
-                    }
-                } else {
-                    let mut tail = pf_c;
-                    while cur_forced_out[tail] != NONE && tail != head {
-                        tail = cur_forced_out[tail];
-                    }
-                    // Forbid closing a non-depot forced chain into a subtour.
-                    if head >= 2 && tail >= 2 && cur_forb_set.insert((tail, head)) {
-                        cur_forbidden.push((tail as u16, head as u16));
-                        let (mt, mh) = mirror_rc_edge(tail, head, n);
-                        if cur_forb_set.insert((mt, mh)) {
-                            cur_forbidden.push((mt as u16, mh as u16));
-                        }
-                    }
-                }
             }
 
-            // If (forb_r, forb_c) was already forced by an earlier mirror step, this child is empty.
-            if cur_forced_out[forb_r] == forb_c {
+            let (m_forb_r, m_forb_c) = ((forb_c + n) % m, (forb_r + n) % m);
+            if cur_forced_out[forb_r] == forb_c || cur_forced_out[m_forb_r] == m_forb_c {
                 continue;
             }
-            let (m_forb_r, m_forb_c) = mirror_rc_edge(forb_r, forb_c, n);
-            if cur_forced_out[m_forb_r] == m_forb_c {
+            let mut ch_fo = cur_forced_out.clone();
+            let mut ch_fi = cur_forced_in.clone();
+            let mut ch_forb = cur_forb.clone();
+            ch_forb.set(forb_r, forb_c);
+            ch_forb.set(m_forb_r, m_forb_c);
+            if !propagate_constraints(m, &base_cost, &mut ch_fo, &mut ch_fi, &mut ch_forb, Some(n))
+            {
                 continue;
-            }
-
-            let mut ch_forb = cur_forbidden.clone();
-            ch_forb.push((forb_r as u16, forb_c as u16));
-            ch_forb.push((m_forb_r as u16, m_forb_c as u16));
-
-            cur_stamp = cur_stamp.wrapping_add(1);
-            if cur_stamp == 0 {
-                forb_stamp.fill(0);
-                cur_stamp = 1;
-            }
-            for &(fi, fj) in &ch_forb {
-                forb_stamp[fi as usize * dim + fj as usize] = cur_stamp;
             }
 
             let eff_cost = |i: usize, j: usize| -> i64 {
-                if cur_forced_out[i] != NONE && cur_forced_out[i] != j {
-                    return INF;
+                if (ch_fo[i] != NONE && ch_fo[i] != j)
+                    || (ch_fi[j] != NONE && ch_fi[j] != i)
+                    || ch_forb.get(i, j)
+                {
+                    INF
+                } else {
+                    root_cost[i][j]
                 }
-                if cur_forced_in[j] != NONE && cur_forced_in[j] != i {
-                    return INF;
-                }
-                if forb_stamp[i * dim + j] == cur_stamp {
-                    return INF;
-                }
-                base_cost[i][j]
             };
 
             let mut rm = node.row_match.clone();
@@ -1973,7 +2493,7 @@ pub fn solve_exact_bnb_rc(
             let mut u = node.u.clone();
             let mut v = node.v.clone();
             let mut unmatched_rows = Vec::new();
-            for i in 0..dim {
+            for i in 0..m {
                 let j = rm[i];
                 if eff_cost(i, j) >= INF {
                     rm[i] = NONE;
@@ -1985,7 +2505,7 @@ pub fn solve_exact_bnb_rc(
             nodes_explored += 1;
             let mut feasible = true;
             for ur in unmatched_rows {
-                if !augment_one_row(dim, ur, &eff_cost, &mut rm, &mut cm, &mut u, &mut v) {
+                if !augment_one_row(m, ur, &eff_cost, &mut rm, &mut cm, &mut u, &mut v) {
                     feasible = false;
                     break;
                 }
@@ -1996,10 +2516,10 @@ pub fn solve_exact_bnb_rc(
 
             let mut ch_val = 0i64;
             let mut dual_sum = 0i64;
-            for i in 0..dim {
-                ch_val += base_cost[i][rm[i]];
+            for i in 0..m {
+                ch_val += root_cost[i][rm[i]];
                 dual_sum += u[i] + v[i];
-                for j in 0..dim {
+                for j in 0..m {
                     let c = eff_cost(i, j);
                     if c < INF {
                         assert!(u[i] + v[j] <= c, "RC child AP dual infeasible");
@@ -2008,11 +2528,15 @@ pub fn solve_exact_bnb_rc(
             }
             assert_eq!(ch_val, dual_sum, "RC child AP primal != dual");
 
-            if ((ch_val + 1) / 2) as usize >= best_len {
+            let extra = one_step_subtour_lift(m, &[], &eff_cost, &rm, &u, &v);
+            let ch_lb = (ch_val - root_rhs + extra).max(node.lb);
+            if ((ch_lb.max(0) + 1) / 2) as usize >= best_len {
                 continue;
             }
 
-            if let Ok((ord_a, ord_b)) = inspect_rc_solution(&rm, &cur_forced_out, n) {
+            if let Ok((ord_a, ord_b)) =
+                inspect_cyc2_rc_solution(&rm, &ch_fo, &u, &v, &eff_cost, n)
+            {
                 let wa = assemble_rc_order(&all_2n, &ord_a);
                 let wb = assemble_rc_order(&all_2n, &ord_b);
                 let cand = if wa.len() <= wb.len() { wa } else { wb };
@@ -2021,27 +2545,50 @@ pub fn solve_exact_bnb_rc(
                     best_len = cand.len();
                     best_str = Some(cand);
                 }
-            } else {
-                heap.push(CycBnbNode {
-                    lb: ch_val,
-                    id: next_id,
-                    row_match: rm,
-                    col_match: cm,
-                    u,
-                    v,
-                    forced_out: cur_forced_out.clone(),
-                    forced_in: cur_forced_in.clone(),
-                    forbidden: ch_forb,
-                });
-                next_id += 1;
+                if ((ch_lb.max(0) + 1) / 2) as usize >= best_len {
+                    continue;
+                }
             }
+
+            if best_len < usize::MAX {
+                if !apply_rc_fixing(
+                    m,
+                    &root_cost,
+                    &u,
+                    &v,
+                    ch_val - root_rhs,
+                    (2 * best_len - 1) as i64,
+                    &ch_fo,
+                    &ch_fi,
+                    &mut ch_forb,
+                    Some(n),
+                ) {
+                    continue;
+                }
+            }
+
+            let cyc_cnt = decompose_cycles(&rm).len();
+            heap.push(CycBnbNode {
+                lb: ch_lb,
+                cycles_cnt: cyc_cnt,
+                depth: node.depth.saturating_add(1),
+                id: next_id,
+                row_match: rm,
+                col_match: cm,
+                u,
+                v,
+                forced_out: ch_fo,
+                forced_in: ch_fi,
+                forb: ch_forb,
+            });
+            next_id += 1;
         }
     }
 
     let final_lb = if exhausted {
         best_len
     } else if let Some(top) = heap.peek() {
-        (((top.lb + 1) / 2) as usize).min(best_len).max(root_lb)
+        (((top.lb.max(0) + 1) / 2) as usize).min(best_len).max(root_lb)
     } else {
         best_len
     };
@@ -2179,56 +2726,94 @@ pub fn certify_rc(
             lb_source = "AP_RC";
         }
         if best_w.len() > lb && n <= 150 {
-            // Exact depot-free 2n x 2n cyclic Held-Karp subtour dual for DNA SCS-RC:
-            // Any valid RC superstring W induces a single Hamiltonian cycle
-            //   u_1 -> ... -> u_n -> flip(u_n) -> ... -> flip(u_1) -> u_1
-            // on all 2n vertices with C_cyc[u][flip(u)] = |V[u]| and C_cyc[u][v] = |V[u]| - ov(u,v),
-            // of total weight <= 2 * |W|. Thus ceil(HK_dual_cyc(C_cyc) / 2) <= OPT_RC unconditionally,
-            // with zero depot-slack degeneracy.
-            let m = 2 * n;
-            let mut cyc2 = vec![vec![INF; m]; m];
-            for u in 0..m {
-                let lu = all_2n[u].len() as i64;
-                for v in 0..m {
-                    if u == v {
-                        continue;
+            let cyc2 = build_rc_cyc2_cost(n, &all_2n, &ov2);
+            if let Some(hk) =
+                lagrangean_subtour_dual(&cyc2, &[], &[], 50, Some((2 * best_w.len() - 1) as i64))
+            {
+                let hk_rc = ((hk.best_lb.max(0) + 1) / 2) as usize;
+                if hk_rc > lb {
+                    lb = hk_rc;
+                    lb_source = "HK_dual_RC";
+                }
+                if best_w.len() > lb {
+                    // Check if HK matching already forms a valid 2-flip-edge RC tour.
+                    let empty_fo = vec![NONE; 2 * n];
+                    if let Ok((ord_a, ord_b)) = inspect_cyc2_rc_solution(
+                        &hk.best_rm,
+                        &empty_fo,
+                        &hk.best_u,
+                        &hk.best_v,
+                        |i, j| hk.best_cost[i][j],
+                        n,
+                    ) {
+                        let wa = assemble_rc_order(&all_2n, &ord_a);
+                        let wb = assemble_rc_order(&all_2n, &ord_b);
+                        let cand = if wa.len() <= wb.len() { wa } else { wb };
+                        if cand.len() < best_w.len() {
+                            best_w = cand;
+                            winner = "hk_exact_rc";
+                        }
                     }
-                    if (u % n) == (v % n) {
-                        cyc2[u][v] = lu;
-                    } else {
-                        cyc2[u][v] = lu - (ov2[u * m + v] as i64);
+                    // Also try reduced-cost-guided RC greedy + strand-aware local search.
+                    if best_w.len() > lb {
+                        let g_hk = hk_guided_rc_order(n, &ov2, &hk.best_cost, &hk.best_u, &hk.best_v);
+                        let imp = local_search_rc(n, &all_2n, &ov2, &g_hk, 15);
+                        let cand = assemble_rc_order(&all_2n, &imp);
+                        if cand.len() < best_w.len() {
+                            best_w = cand;
+                            winner = "hk_greedy_rc+ls";
+                        }
                     }
                 }
-            }
-            let hk2 = lagrangean_subtour_dual_lb(&cyc2, &[], 50);
-            let hk_rc = ((hk2 + 1) / 2) as usize;
-            if hk_rc > lb {
-                lb = hk_rc;
-                lb_source = "HK_dual_RC";
             }
         }
     }
 
-    // Stage 4: Optional exact symmetric doubled-graph Carpaneto-Toth BnB (n <= 200).
+    // Stage 4: Optional exact pure-Rust Sparse Branch-and-Cut MILP (|E_+| <= 600) with
+    // exact i128 dual certification, falling back to symmetric depot-free HK-BnB (n <= 200).
     let mut bnb_nodes = 0usize;
     let mut bnb_ms = 0.0;
     if use_exact && best_w.len() > lb && n <= 200 {
-        let bnb = solve_exact_bnb_rc(&req, Some(&best_w), 50_000, 10_000.0)?;
-        bnb_nodes = bnb.nodes;
-        bnb_ms = bnb.ms;
-        if let Some(sup) = bnb.superstring {
-            if sup.len() < best_w.len() {
-                best_w = sup;
-                winner = "exact_bnb_rc";
+        let mut solved_opt = false;
+        if let Some(milp) =
+            crate::milp::solve_exact_milp_rc(&req, Some(&best_w), 600, 10_000, 10_000.0)?
+        {
+            bnb_nodes += milp.nodes;
+            bnb_ms += milp.ms;
+            if let Some(sup) = milp.superstring {
+                if sup.len() < best_w.len() {
+                    best_w = sup;
+                    winner = "exact_milp_rc";
+                }
             }
+            if milp.final_lb > lb {
+                lb = milp.final_lb;
+                lb_source = if milp.proven_optimal {
+                    "exact_milp_rc"
+                } else {
+                    "milp_rc_dual_lb"
+                };
+            }
+            solved_opt = milp.proven_optimal || best_w.len() == lb;
         }
-        if bnb.final_lb > lb {
-            lb = bnb.final_lb;
-            lb_source = if bnb.proven_optimal {
-                "exact_bnb_rc"
-            } else {
-                "bnb_rc_dual_lb"
-            };
+        if !solved_opt && best_w.len() > lb {
+            let bnb = solve_exact_bnb_rc(&req, Some(&best_w), 50_000, 5_000.0)?;
+            bnb_nodes += bnb.nodes;
+            bnb_ms += bnb.ms;
+            if let Some(sup) = bnb.superstring {
+                if sup.len() < best_w.len() {
+                    best_w = sup;
+                    winner = "exact_bnb_rc";
+                }
+            }
+            if bnb.final_lb > lb {
+                lb = bnb.final_lb;
+                lb_source = if bnb.proven_optimal {
+                    "exact_bnb_rc"
+                } else {
+                    "bnb_rc_dual_lb"
+                };
+            }
         }
     }
 
