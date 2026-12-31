@@ -43,6 +43,7 @@ h2h_lazy_scs/             claim: output no longer than lazy-scs on 15 datasets
                             RefSeq files, so reproduce.sh does not run it
 h2h_lkh/                  claim: matches or beats LKH-3 on length, far faster on unmerged real data
   bench.py, lkh_io.rs       rules and runner; conversion to and from LKH's format (rustc -O lkh_io.rs)
+h2h_scs2/                 claim: v0.6.0 against practical-scs-2opt on its inputs and ours, losses included
 
 <other claims>/           same layout: <claim>.rs, <claim>_RESULTS.txt, <claim>_TIMINGS.txt
 

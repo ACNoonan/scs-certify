@@ -337,6 +337,9 @@ the `scs-certify` CLI additionally runs `Or-Opt` for `n_req <= 1,500` and `M_0` 
 
 ### 7. Head-to-head comparison against other implementations
 
+**The `scs2` results here are for v0.3.0 on inputs up to 7 million characters. [Section 13](#13-against-practical-scs-2opt-v060) is current and includes larger inputs where
+`scs2` is shorter or faster.**
+
 ![Head-to-head speedup and certified gap](figures/h2h_benchmark.svg)
 
 *Note: Unlike sections 1–6, this external comparison depends on pinned third-party
@@ -558,6 +561,49 @@ was given our proven lower bound so it could stop on reaching it, and its time l
 converting the input. Both tools were pinned to one core, except `scs-certify` on the full genome.
 [h2h_lkh/bench.py](h2h_lkh/bench.py) has the rules and one setting we changed after a smoke test.
 
+### 13. Against `practical-scs-2opt`, v0.6.0
+
+[h2h_scs2/scs2_RESULTS.txt](h2h_scs2/scs2_RESULTS.txt). This replaces the v0.3.0 comparison in
+section 7 on more and larger inputs. The first six rows are
+[practical-scs-2opt](https://github.com/rob-p/practical-scs-2opt)'s own synthetic inputs, written
+by its script and seed. The other 15 are the datasets of section 11. We fixed the list before
+running. The shorter length is in bold.
+
+| Dataset | `scs-certify` | `scs2 solve` | our lower bound | `scs-certify`, one core / default | `scs2`, one core / default |
+|---|---:|---:|---:|---:|---:|
+| `repeats_G20000_n1000_l100` | **17,302** | 17,371 | 17,299 | 309 ms / 330 ms | 58 ms / 74 ms |
+| `random_G20000_n1000_l100` | 19,793 | 19,793 | 19,793 | 11 ms / 13 ms | 42 ms / 40 ms |
+| `repeats_G200000_n20000_l100` | 183,696 | **183,692** | 183,692 | 1.4 s / 1.2 s | 2.3 s / 921 ms |
+| `random_G200000_n20000_l100` | 199,987 | 199,987 | 199,987 | 236 ms / 251 ms | 1.8 s / 564 ms |
+| `repeats_G1000000_n100000_l100` | 912,434 | **910,975** | 910,809 | 13.7 s / 11.6 s | 17.7 s / 5.4 s |
+| `random_G1000000_n100000_l100` | **999,937** | 999,940 | 999,937 | 2.4 s / 2.6 s | 12.0 s / 3.1 s |
+| `phiX174_k31_full` | 5,386 | 5,386 | 5,386 | 5 ms / 4 ms | 73 ms / 45 ms |
+| `HTT_human_k31_full` | 13,468 | 13,468 | 13,468 | 6 ms / 8 ms | 281 ms / 118 ms |
+| `SARS2_k31_full` | **29,901** | 29,930 | 29,901 | 12 ms / 15 ms | 832 ms / 273 ms |
+| `Scer_chrI_k31_full` | 227,910 | 227,910 | 227,910 | 90 ms / 97 ms | 12.6 s / 2.9 s |
+| `HTT_SpCas9_23nt` | 10,047 | 10,047 | 10,047 | 5 ms / 4 ms | 12 ms / 14 ms |
+| `SARS2_reads_3k_r100` | 29,880 | 29,880 | 29,880 | 25 ms / 27 ms | 143 ms / 99 ms |
+| `Scer_chrI_23k_r100` | **229,664** | 229,848 | 229,664 | 560 ms / 570 ms | 2.2 s / 656 ms |
+| `Ecoli_30kb_10x_r150` | 29,959 | 29,959 | 29,959 | 23 ms / 28 ms | 136 ms / 97 ms |
+| `Ecoli_100kb_10x_r150` | 99,993 | 99,993 | 99,993 | 92 ms / 106 ms | 675 ms / 287 ms |
+| `Ecoli_300kb_10x_r150` | **298,883** | 298,981 | 298,883 | 488 ms / 524 ms | 2.8 s / 838 ms |
+| `Ecoli_full_10x_r150` | **4,602,071** | 4,602,275 | 4,602,018 | 47.0 s / 46.9 s | 69.4 s / 15.4 s |
+| `Chukhin_r4_P8` | **698** | 706 | 698 | 3 ms / 1 ms | 7 ms / 10 ms |
+| `Chukhin_r6_P21` | **1,796** | 1,817 | 1,796 | 2 ms / 2 ms | 16 ms / 26 ms |
+| `LocalTrap_k8` | **35** | 50 | 35 | 1 ms / 1 ms | 2 ms / 3 ms |
+| `HiFi_VNTR_n500_r1000` | **89,390** | 90,237 | 89,390 | 72 ms / 82 ms | 1.4 s / 664 ms |
+
+- **Length:** `scs-certify` is shorter on 10 of 21, ties on 9 and is longer on 2.
+- **Where it loses:** both losses are `scs2`'s own repeat-heavy inputs. The gap is 4 characters at
+  20,000 reads and 1,459 (0.16%) at 100,000 reads. Large, repeat-heavy read sets are the known
+  weak spot.
+- **Proven shortest by its own bound:** 17 of 21 for `scs-certify`, 9 of 21 for `scs2`.
+- **Speed on one core:** `scs-certify` is faster on 20 of 21.
+- **Speed with default threading:** `scs2` makes good use of many cores and `scs-certify` does not.
+  On this 16-core machine `scs2` is faster on 4 of 21, including the full *E. coli* genome (15 s
+  against 47 s).
+- **Memory:** `scs2` needs about twice as much on the largest inputs.
+
 ## Limits
 
 - **Worst-case 2x guarantee applies only when the full-trie 2-approximation runs; `euler_sam`
@@ -571,7 +617,7 @@ converting the input. Both tools were pinned to one core, except `scs-certify` o
   a gap remains and `n_req <= 1,000` and `--no-multicut` is not set). Because `euler_sam`
   does not run the paper's full connection phase above that cutoff, it has no standalone
   worst-case `<= 2W` theorem there (and trails `scs2` by 4 bp on `repeats_G200000_n20000_l100`:
-  `183,696` vs `183,692`, certified within `0.002%`).
+  `183,696` vs `183,692`, and by 1,459 on `repeats_G1000000_n100000_l100`; section 13).
 - **Local search and `M_0` Multi-Cut have no standalone worst-case guarantee.** The fuzzer
   finds 5-string instances where trim + Or-Opt stops 43% above optimal.
 - **Lower-bound certificates can be loose.** `W_sam` can be strictly weaker than `W_max`
