@@ -50,6 +50,7 @@ pub mod rauzy;
 pub mod rng;
 pub mod sam;
 pub mod solver;
+pub mod sparse3opt;
 pub mod strings;
 pub mod variants;
 pub mod vocab;

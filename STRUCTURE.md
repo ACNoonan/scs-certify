@@ -22,6 +22,7 @@ src/                      the library (no dependencies)
   variants.rs               certified Cyclic (--cyclic), DNA-RC (--rc), and Circular DNA-RC (--cyclic --rc) pipelines
   solver.rs                 the paper's algorithm, Sections 2.3 to 7
   improve.rs                trim, O(n) cyclic rotation, Or-Opt, Or-Opt+
+  sparse3opt.rs             Or-3opt over candidate lists, for orders of any size
   greedy.rs                 Greedy, fast O(n^2) Greedy, and Theorem 4.1 adversarial tie-breaking
   exact.rs                  Held-Karp exact solver, n <= 18
   instances.rs              instance generators and the fuzzer's mutation
@@ -43,7 +44,8 @@ h2h_lazy_scs/             claim: output no longer than lazy-scs on 15 datasets
                             RefSeq files, so reproduce.sh does not run it
 h2h_lkh/                  claim: matches or beats LKH-3 on length, far faster on unmerged real data
   bench.py, lkh_io.rs       rules and runner; conversion to and from LKH's format (rustc -O lkh_io.rs)
-h2h_scs2/                 claim: v0.6.0 against practical-scs-2opt on its inputs and ours, losses included
+h2h_scs2/                 claim: never longer than practical-scs-2opt on its inputs, ours, and fresh ones
+  make_heldout.py           writes the held-out inputs
 h2h_concorde/             claim: --exact answers match Concorde's proven optimum on 12 instances
 
 <other claims>/           same layout: <claim>.rs, <claim>_RESULTS.txt, <claim>_TIMINGS.txt

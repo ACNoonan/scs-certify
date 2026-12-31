@@ -7,7 +7,8 @@
 //!     `W_comp` fallback when `|T| > W_max`.
 //!   - Large/long instances (`--compact`, `sum |s_i|(|s_i|+1)/2 > 2.5M`, or `n_req > 3500`):
 //!     linear-memory `O(L)` bounds and solver (`preprocess_linear` + `W_sam` + `LB_Rauzy`
-//!     + `solve_greedy_linear` + `O(n)` cyclic cut), plus `Or-Opt` (`O(n^2)`) when
+//!     + Greedy + `O(n)` cyclic cut), then sparse Or-3opt (`improve_order_sparse`) at any size
+//!     when a gap remains, plus `Or-Opt` (`O(n^2)`) when
 //!     `n_req <= 1500` and `M_0` Multi-Cut / `AP_open` (`O(n^2)`) when a gap remains and
 //!     `n_req <= 1000` (unless `--no-multicut` is passed).
 //!   - Optional `--exact`: zero-dependency exact-integer Carpaneto-Toth ATSP Branch-and-Bound
@@ -30,17 +31,20 @@ use scs2approx::improve::{
     best_cyclic_rotation, improve_or_opt, improve_or_opt_preprocessed, merge_order, trim_superstring,
 };
 use scs2approx::kmer::{detect_acgt_kmer_len, solve_kmer_dbg, solve_kmer_dbg_from_seqs};
-use scs2approx::linear::{preprocess_linear, solve_greedy_linear, verify_all_contained_linear};
+use scs2approx::linear::{preprocess_linear, solve_greedy_candidates, verify_all_contained_linear};
 use scs2approx::multicut::solve_m0_multicut_preprocessed;
 use scs2approx::rauzy::compute_lb_rauzy;
 use scs2approx::sam::{build_sam_model, SubstringComplexity};
 use scs2approx::solver::solve_scs_2approx;
+use scs2approx::sparse3opt::improve_order_sparse;
 use scs2approx::variants::{
     certify_cyclic, certify_cyclic_rc, certify_rc, verify_all_contained_cyclic,
     verify_all_contained_cyclic_rc, verify_all_contained_rc,
 };
 
 const FULL_TRIE_BUDGET: u128 = 2_500_000;
+/// Successors per string that the sparse Or-3opt considers.
+const SPARSE_CANDIDATES: usize = 16;
 
 fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
     while b != 0 {
@@ -421,14 +425,34 @@ fn certify_reads(
 
         // Stage 2: O(L) Aho-Corasick Greedy + cyclic rotation ONLY if a gap remains.
         if best_s.len() > lb {
-            let (_, gord) = solve_greedy_linear(&req);
+            let (gidx, succ) = solve_greedy_candidates(&req, SPARSE_CANDIDATES);
+            let gord: Vec<Vec<u8>> = gidx.iter().map(|&i| req[i].clone()).collect();
             let grot = best_cyclic_rotation(&gord);
             let gsup = merge_order(&grot);
             len_groo = Some(gsup.len());
+            let euler_idx: Vec<usize> = best_ord
+                .iter()
+                .map(|s| req.binary_search(s).expect("order holds only required strings"))
+                .collect();
             if gsup.len() < best_s.len() {
                 best_s = gsup;
                 best_ord = grot;
                 winner = "linear_greedy+rot";
+            }
+
+            // Stage 2b: Or-3opt over sparse candidate lists, from both orders. No size limit.
+            for (start, name) in [(&euler_idx, "euler_sam+or3opt"), (&gidx, "linear_greedy+or3opt")] {
+                if best_s.len() == lb {
+                    break;
+                }
+                let (idx, _) = improve_order_sparse(&req, start, &succ);
+                let ord: Vec<Vec<u8>> = idx.into_iter().map(|i| req[i].clone()).collect();
+                let sup = merge_order(&ord);
+                if sup.len() < best_s.len() {
+                    best_s = sup;
+                    best_ord = ord;
+                    winner = name;
+                }
             }
         }
 
@@ -451,7 +475,7 @@ fn certify_reads(
             let (oo, _) = improve_or_opt_preprocessed(&best_ord, 3, 20);
             if oo.len() < best_s.len() {
                 best_s = oo;
-                winner = if winner == "euler_sam" {
+                winner = if winner.starts_with("euler") {
                     "euler_sam+oropt"
                 } else {
                     "linear_greedy+rot+oropt"

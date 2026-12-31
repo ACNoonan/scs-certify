@@ -21,8 +21,9 @@ answer meets that bound, the answer is proven shortest. When it doesn't, you get
 remaining gap.
 
 On reads covering the whole 4.64 Mb *E. coli* genome (309,443 reads, 46.4 million
-characters), its answer is within 53 characters, or 0.0012%, of the shortest possible. That
-run took 44 seconds and 5.3 GB of memory ([section 11](#11-against-lazy-scs)).
+characters), its answer is within 4 characters of the shortest possible. That run took
+47 seconds and 5.3 GB of memory ([section 13](#13-against-practical-scs-2opt)). The released v0.6.0
+gets within 53.
 
 On 12 smaller inputs, the exact solver Concorde independently confirmed that the `--exact` answer
 is the shortest possible ([section 14](#14-against-concorde)).
@@ -45,7 +46,7 @@ bound; see [Limits](#limits).
 From a local clone:
 
 ```bash
-cargo test                                         # 31 tests (invariants, witnesses, unit, doc-test)
+cargo test                                         # 32 tests (invariants, witnesses, unit, doc-test)
 cargo run --release --bin scs-certify -- --self-test
 ./reproduce.sh                                     # rebuilds all *_RESULTS.txt files
 ```
@@ -144,7 +145,8 @@ reports exact rational ratio (`len / lb`) and gap (`(len - lb) / lb`) in `u128` 
   exact reduced rational Kempa–Prezza `delta_KP = max_m (|V_m| / m)`, and `LB_V` for both the
   input set and the certified superstring.
 - **Heuristics:** 2-approximation + trim + `O(n)` cyclic rotation + Or-Opt/Or-Opt+,
-  `O(L)` Aho-Corasick Greedy, and `M_0` Multi-Cut cycle opening.
+  `O(L)` Aho-Corasick Greedy, Or-3opt over sparse candidate lists at any input size, and `M_0`
+  Multi-Cut cycle opening.
 - **Verification:** `O(L + |T|)` Aho-Corasick check that every output contains every input
   string, plus exact `u128` rational gap reporting.
 
@@ -164,6 +166,7 @@ reports exact rational ratio (`len / lb`) and gap (`(len - lb) / lb`) in `u128` 
 | Held-Karp Lagrangian BnB | `src/bnb.rs` | Pure-Rust exact `i64` Held-Karp subtour dual + reduced-cost fixing + Carpaneto–Toth BnB fallback |
 | Cyclic, DNA-RC & Circular DNA-RC | `src/variants.rs` | Circular genome (`--cyclic`), double-stranded DNA (`--rc`), and combined circular double-stranded DNA (`--cyclic --rc`) bounds, heuristics, exact solvers, and linear-time verifiers |
 | Trim, cyclic cut, Or-Opt, Or-Opt+ | `src/improve.rs` | Monotone post-processing (preserves the factor-2 bound) |
+| Sparse Or-3opt | `src/sparse3opt.rs` | Local search at any input size, over each string's 16 largest-overlap successors |
 | Held-Karp exact DP (`n <= 18`) | `src/exact.rs` | Independent exact reference for small-instance verification |
 
 ## Results
@@ -327,7 +330,7 @@ directly where `W_max`, `W_comp`, and `AP_open` all stop at `4M + 2`:
 **Linear-memory `O(L)` compact scaling (`W_sam + LB_Rauzy + Aho-Corasick Greedy + verify`):**
 Inputs up to `10^6` bytes and `180.5M` distinct substrings run without building a full
 substring trie (note: the benchmark table below runs only the linear-memory pipeline;
-the `scs-certify` CLI additionally runs `Or-Opt` for `n_req <= 1,500` and `M_0` Multi-Cut
+the `scs-certify` CLI additionally runs sparse Or-3opt at any size, `Or-Opt` for `n_req <= 1,500` and `M_0` Multi-Cut
 / `AP_open` when a gap remains and `n_req <= 1,000`, unless `--no-multicut` is passed):
 
 | Instance | `n_req` | Bytes | Distinct substrings | SAM states | `W_sam` | `LB_Rauzy` | `Gr+rot` | Ratio | Total time |
@@ -507,6 +510,9 @@ A length in bold is proven shortest by that tool's own bound.
 | `HiFi_VNTR_n500_r1000` | 500 | **89,390** | 90,222 | 64 ms / 48 MB | 176 ms / 94 MB |
 | `Ecoli_full_10x_r150` | 309,443 | 4,602,071 | 4,602,949 | 43.52 s / 5,266 MB | 47.08 s / 6,794 MB |
 
+These runs used v0.6.0, before the sparse Or-3opt search was added. The current source gives
+4,602,022 on `Ecoli_full_10x_r150` ([section 13](#13-against-practical-scs-2opt)).
+
 - **Length:** `scs-certify` is shorter on 11 of 15 and ties on the other 4.
 - **Proven shortest:** 14 of 15 for `scs-certify`, 4 of 15 for `lazy-scs`.
 - **Lower bound:** the same on 11 of 15, higher for `scs-certify` on 4. Most of the
@@ -548,6 +554,8 @@ strong general-purpose baseline. These are the datasets of section 11.
 | `HiFi_VNTR_n500_r1000` | 491 | 89,390 | 89,390 | 64 ms | 0.39 s |
 | `Ecoli_full_10x_r150` | 162 (merged) | 4,602,071 | 4,602,122 | 43.5 s | 1.80 s |
 
+These runs used v0.6.0, before the sparse Or-3opt search was added.
+
 - **Length:** 13 ties, one shorter answer for `scs-certify` (the full *E. coli* genome, by 51),
   and one input where LKH returned nothing within 15 minutes.
 - **The hard instances are not hard for LKH.** It solves both `Chukhin` rows and `LocalTrap_k8`
@@ -564,9 +572,10 @@ was given our proven lower bound so it could stop on reaching it, and its time l
 converting the input. Both tools were pinned to one core, except `scs-certify` on the full genome.
 [h2h_lkh/bench.py](h2h_lkh/bench.py) has the rules and one setting we changed after a smoke test.
 
-### 13. Against `practical-scs-2opt`, v0.6.0
+### 13. Against `practical-scs-2opt`
 
-[h2h_scs2/scs2_RESULTS.txt](h2h_scs2/scs2_RESULTS.txt). This replaces the v0.3.0 comparison in
+[h2h_scs2/scs2_RESULTS.txt](h2h_scs2/scs2_RESULTS.txt). These runs use the current source, which is
+v0.6.0 plus a new local search that is not in a release yet. This replaces the v0.3.0 comparison in
 section 7 on more and larger inputs. The first six rows are
 [practical-scs-2opt](https://github.com/rob-p/practical-scs-2opt)'s own synthetic inputs, written
 by its script and seed. The other 15 are the datasets of section 11. We fixed the list before
@@ -574,38 +583,59 @@ running. The shorter length is in bold.
 
 | Dataset | `scs-certify` | `scs2 solve` | our lower bound | `scs-certify`, one core / default | `scs2`, one core / default |
 |---|---:|---:|---:|---:|---:|
-| `repeats_G20000_n1000_l100` | **17,302** | 17,371 | 17,299 | 309 ms / 330 ms | 58 ms / 74 ms |
-| `random_G20000_n1000_l100` | 19,793 | 19,793 | 19,793 | 11 ms / 13 ms | 42 ms / 40 ms |
-| `repeats_G200000_n20000_l100` | 183,696 | **183,692** | 183,692 | 1.4 s / 1.2 s | 2.3 s / 921 ms |
-| `random_G200000_n20000_l100` | 199,987 | 199,987 | 199,987 | 236 ms / 251 ms | 1.8 s / 564 ms |
-| `repeats_G1000000_n100000_l100` | 912,434 | **910,975** | 910,809 | 13.7 s / 11.6 s | 17.7 s / 5.4 s |
-| `random_G1000000_n100000_l100` | **999,937** | 999,940 | 999,937 | 2.4 s / 2.6 s | 12.0 s / 3.1 s |
-| `phiX174_k31_full` | 5,386 | 5,386 | 5,386 | 5 ms / 4 ms | 73 ms / 45 ms |
-| `HTT_human_k31_full` | 13,468 | 13,468 | 13,468 | 6 ms / 8 ms | 281 ms / 118 ms |
-| `SARS2_k31_full` | **29,901** | 29,930 | 29,901 | 12 ms / 15 ms | 832 ms / 273 ms |
-| `Scer_chrI_k31_full` | 227,910 | 227,910 | 227,910 | 90 ms / 97 ms | 12.6 s / 2.9 s |
-| `HTT_SpCas9_23nt` | 10,047 | 10,047 | 10,047 | 5 ms / 4 ms | 12 ms / 14 ms |
-| `SARS2_reads_3k_r100` | 29,880 | 29,880 | 29,880 | 25 ms / 27 ms | 143 ms / 99 ms |
-| `Scer_chrI_23k_r100` | **229,664** | 229,848 | 229,664 | 560 ms / 570 ms | 2.2 s / 656 ms |
-| `Ecoli_30kb_10x_r150` | 29,959 | 29,959 | 29,959 | 23 ms / 28 ms | 136 ms / 97 ms |
-| `Ecoli_100kb_10x_r150` | 99,993 | 99,993 | 99,993 | 92 ms / 106 ms | 675 ms / 287 ms |
-| `Ecoli_300kb_10x_r150` | **298,883** | 298,981 | 298,883 | 488 ms / 524 ms | 2.8 s / 838 ms |
-| `Ecoli_full_10x_r150` | **4,602,071** | 4,602,275 | 4,602,018 | 47.0 s / 46.9 s | 69.4 s / 15.4 s |
-| `Chukhin_r4_P8` | **698** | 706 | 698 | 3 ms / 1 ms | 7 ms / 10 ms |
-| `Chukhin_r6_P21` | **1,796** | 1,817 | 1,796 | 2 ms / 2 ms | 16 ms / 26 ms |
-| `LocalTrap_k8` | **35** | 50 | 35 | 1 ms / 1 ms | 2 ms / 3 ms |
-| `HiFi_VNTR_n500_r1000` | **89,390** | 90,237 | 89,390 | 72 ms / 82 ms | 1.4 s / 664 ms |
+| `repeats_G20000_n1000_l100` | **17,302** | 17,371 | 17,299 | 302 ms / 311 ms | 51 ms / 75 ms |
+| `random_G20000_n1000_l100` | 19,793 | 19,793 | 19,793 | 11 ms / 13 ms | 36 ms / 42 ms |
+| `repeats_G200000_n20000_l100` | 183,692 | 183,692 | 183,692 | 1.0 s / 950 ms | 1.9 s / 937 ms |
+| `random_G200000_n20000_l100` | 199,987 | 199,987 | 199,987 | 206 ms / 206 ms | 1.5 s / 550 ms |
+| `repeats_G1000000_n100000_l100` | **910,889** | 910,975 | 910,809 | 12.1 s / 10.9 s | 15.2 s / 5.3 s |
+| `random_G1000000_n100000_l100` | **999,937** | 999,940 | 999,937 | 2.1 s / 2.2 s | 10.9 s / 2.9 s |
+| `phiX174_k31_full` | 5,386 | 5,386 | 5,386 | 5 ms / 4 ms | 61 ms / 45 ms |
+| `HTT_human_k31_full` | 13,468 | 13,468 | 13,468 | 6 ms / 7 ms | 204 ms / 120 ms |
+| `SARS2_k31_full` | **29,901** | 29,930 | 29,901 | 11 ms / 11 ms | 607 ms / 274 ms |
+| `Scer_chrI_k31_full` | 227,910 | 227,910 | 227,910 | 72 ms / 73 ms | 10.4 s / 3.2 s |
+| `HTT_SpCas9_23nt` | 10,047 | 10,047 | 10,047 | 3 ms / 3 ms | 11 ms / 14 ms |
+| `SARS2_reads_3k_r100` | 29,880 | 29,880 | 29,880 | 20 ms / 22 ms | 119 ms / 95 ms |
+| `Scer_chrI_23k_r100` | **229,664** | 229,848 | 229,664 | 477 ms / 509 ms | 1.8 s / 635 ms |
+| `Ecoli_30kb_10x_r150` | 29,959 | 29,959 | 29,959 | 21 ms / 27 ms | 116 ms / 89 ms |
+| `Ecoli_100kb_10x_r150` | 99,993 | 99,993 | 99,993 | 82 ms / 82 ms | 516 ms / 261 ms |
+| `Ecoli_300kb_10x_r150` | **298,883** | 298,981 | 298,883 | 381 ms / 387 ms | 2.3 s / 768 ms |
+| `Ecoli_full_10x_r150` | **4,602,022** | 4,602,275 | 4,602,018 | 46.7 s / 46.5 s | 63.5 s / 14.6 s |
+| `Chukhin_r4_P8` | **698** | 706 | 698 | 3 ms / 1 ms | 6 ms / 11 ms |
+| `Chukhin_r6_P21` | **1,796** | 1,817 | 1,796 | 2 ms / 2 ms | 15 ms / 29 ms |
+| `LocalTrap_k8` | **35** | 50 | 35 | 1 ms / 1 ms | 1 ms / 3 ms |
+| `HiFi_VNTR_n500_r1000` | **89,390** | 90,237 | 89,390 | 66 ms / 68 ms | 1.3 s / 638 ms |
 
-- **Length:** `scs-certify` is shorter on 10 of 21, ties on 9 and is longer on 2.
-- **Where it loses:** both losses are `scs2`'s own repeat-heavy inputs. The gap is 4 characters at
-  20,000 reads and 1,459 (0.16%) at 100,000 reads. Large, repeat-heavy read sets are the known
-  weak spot.
-- **Proven shortest by its own bound:** 17 of 21 for `scs-certify`, 9 of 21 for `scs2`.
-- **Speed on one core:** `scs-certify` is faster on 20 of 21.
+- **Length:** `scs-certify` is shorter on 11 of 21, ties on 10 and is longer on none.
+- **What changed since v0.6.0:** v0.6.0 lost on two of `scs2`'s own repeat-heavy inputs, by 4
+  characters at 20,000 reads and by 1,459 (0.16%) at 100,000. It had no local search above 1,500
+  strings. `src/sparse3opt.rs` adds one that works at any size, and we wrote it because of those
+  two losses.
+- **Proven shortest by its own bound:** 18 of 21 for `scs-certify`, 9 of 21 for `scs2`.
+- **Speed on one core:** `scs-certify` is faster on 19 of 21, and one is too short to tell apart.
 - **Speed with default threading:** `scs2` makes good use of many cores and `scs-certify` does not.
   On this 16-core machine `scs2` is faster on 4 of 21, including the full *E. coli* genome (15 s
   against 47 s).
 - **Memory:** `scs2` needs about twice as much on the largest inputs.
+
+**Held-out inputs.** Because the new search was written while looking at the inputs above, we also
+ran 10 fresh repeat-heavy inputs from `scs2`'s own generator, with seeds 101 to 105
+([h2h_scs2/heldout_RESULTS.txt](h2h_scs2/heldout_RESULTS.txt), one run each).
+
+| Dataset | `scs-certify` | `scs2 solve` | our lower bound | `scs-certify`, one core / default | `scs2`, one core / default |
+|---|---:|---:|---:|---:|---:|
+| `heldout_s101_G1000000_n100000` | **909,309** | 909,335 | 909,199 | 12.0 s / 11.0 s | 15.3 s / 5.3 s |
+| `heldout_s101_G200000_n20000` | **182,000** | 182,150 | 182,000 | 849 ms / 671 ms | 2.0 s / 951 ms |
+| `heldout_s102_G1000000_n100000` | **902,673** | 902,791 | 902,665 | 10.3 s / 9.2 s | 15.4 s / 5.4 s |
+| `heldout_s102_G200000_n20000` | **181,191** | 181,336 | 181,185 | 1.6 s / 1.4 s | 1.9 s / 1.0 s |
+| `heldout_s103_G1000000_n100000` | **906,003** | 906,009 | 905,994 | 9.6 s / 8.3 s | 15.6 s / 5.4 s |
+| `heldout_s103_G200000_n20000` | 178,886 | 178,886 | 178,886 | 1.1 s / 973 ms | 2.0 s / 999 ms |
+| `heldout_s104_G1000000_n100000` | **903,833** | 903,930 | 903,829 | 9.5 s / 8.6 s | 15.4 s / 5.4 s |
+| `heldout_s104_G200000_n20000` | **181,445** | 181,623 | 181,444 | 1.7 s / 1.6 s | 1.9 s / 980 ms |
+| `heldout_s105_G1000000_n100000` | **906,358** | 906,515 | 906,336 | 11.6 s / 10.2 s | 15.3 s / 5.3 s |
+| `heldout_s105_G200000_n20000` | 180,310 | 180,310 | 180,310 | 655 ms / 535 ms | 1.9 s / 990 ms |
+
+`scs-certify` is shorter on 8, ties on 2 and is longer on none. It is faster on all 10 on one core,
+and slower on 7 of 10 with default threading.
 
 ### 14. Against Concorde
 
@@ -628,6 +658,8 @@ check of the certificates as well as a rival. The 12 cases were fixed before the
 | `Chukhin_r6_P21` | 30 | 1,796 | 1,796 | yes | 3 ms | 14 ms |
 | `LocalTrap_k8` | 6 | 35 | 35 | yes | 2 ms | 4 ms |
 | `HiFi_VNTR_n500_r1000` | 490 | 89,390 | 89,390 | yes | 123 ms | 455 ms |
+
+These runs used v0.6.0, before the sparse Or-3opt search was added.
 
 - **Every `--exact` answer is the true optimum**, confirmed by Concorde on all 12.
 - **Proof:** `--exact` proves 11 of 12. On `repeats_G20000_n1000_l100` it finds the shortest
@@ -653,8 +685,7 @@ The three `P4b` input files are not in this repository, so those rows can't be r
   applies the exact full OpenAI period rule in `O(L)` memory on the SAM, plus `AP_open` when
   a gap remains and `n_req <= 1,000` and `--no-multicut` is not set). Because `euler_sam`
   does not run the paper's full connection phase above that cutoff, it has no standalone
-  worst-case `<= 2W` theorem there (and trails `scs2` by 4 bp on `repeats_G200000_n20000_l100`:
-  `183,696` vs `183,692`, and by 1,459 on `repeats_G1000000_n100000_l100`; section 13).
+  worst-case `<= 2W` theorem there.
 - **Local search and `M_0` Multi-Cut have no standalone worst-case guarantee.** The fuzzer
   finds 5-string instances where trim + Or-Opt stops 43% above optimal.
 - **Lower-bound certificates can be loose.** `W_sam` can be strictly weaker than `W_max`

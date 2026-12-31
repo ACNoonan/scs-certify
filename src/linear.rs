@@ -7,6 +7,7 @@
 use std::collections::{HashSet, VecDeque};
 
 use crate::improve::merge_order;
+use crate::sparse3opt::Candidates;
 
 const NONE: u32 = u32::MAX;
 
@@ -188,12 +189,17 @@ fn find_next_free(parent: &mut [usize], mut x: usize) -> usize {
 /// Returns `(superstring, order)` where `order` is the merged permutation of `req`.
 /// Zero O(n^2) memory: uses only the Aho-Corasick prefix trie and a DSU skip array.
 pub fn solve_greedy_linear(req: &[Vec<u8>]) -> (Vec<u8>, Vec<Vec<u8>>) {
+    let (order, _) = solve_greedy_candidates(req, 0);
+    let order: Vec<Vec<u8>> = order.into_iter().map(|i| req[i].clone()).collect();
+    (merge_order(&order), order)
+}
+
+/// `solve_greedy_linear` as indices into `req`, plus each string's `per_string` largest-overlap
+/// successors, read off the same automaton.
+pub fn solve_greedy_candidates(req: &[Vec<u8>], per_string: usize) -> (Vec<usize>, Candidates) {
     let n = req.len();
-    if n == 0 {
-        return (Vec::new(), Vec::new());
-    }
-    if n == 1 {
-        return (req[0].clone(), req.to_vec());
+    if n <= 1 {
+        return ((0..n).collect(), vec![Vec::new(); n]);
     }
 
     let ac = AcTrie::build(req);
@@ -225,6 +231,25 @@ pub fn solve_greedy_linear(req: &[Vec<u8>]) -> (Vec<u8>, Vec<Vec<u8>>) {
         }
     }
     debug_assert_eq!(timer, n);
+
+    let mut succ: Candidates = vec![Vec::new(); n];
+    if per_string > 0 {
+        for (u, list) in succ.iter_mut().enumerate() {
+            let mut w = ac.fail[ac.end_node[u] as usize] as usize;
+            'chain: while w != 0 {
+                for &v in &pos_to_str[tin[w]..tout[w]] {
+                    // A periodic string can meet the same successor again at a smaller overlap.
+                    if v != u && list.iter().all(|&(s, _)| s as usize != v) {
+                        list.push((v as u32, ac.depth[w]));
+                        if list.len() == per_string {
+                            break 'chain;
+                        }
+                    }
+                }
+                w = ac.fail[w] as usize;
+            }
+        }
+    }
 
     // 2. Bucket all (suffix_node w, string u) pairs by overlap length depth[w] in [1..max_len).
     //    Total pairs <= sum |req[u]| = L.
@@ -289,7 +314,7 @@ pub fn solve_greedy_linear(req: &[Vec<u8>]) -> (Vec<u8>, Vec<Vec<u8>>) {
         if !in_used[i] {
             let mut cur = i;
             loop {
-                order.push(req[cur].clone());
+                order.push(cur);
                 let nxt = out_next[cur];
                 if nxt == NONE {
                     break;
@@ -299,8 +324,7 @@ pub fn solve_greedy_linear(req: &[Vec<u8>]) -> (Vec<u8>, Vec<Vec<u8>>) {
         }
     }
     debug_assert_eq!(order.len(), n);
-    let superstring = merge_order(&order);
-    (superstring, order)
+    (order, succ)
 }
 
 /// Linear-time O(L + |superstring|) exact containment verification for all raw input strings.

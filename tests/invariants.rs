@@ -3,7 +3,7 @@
 
 use scs2approx::exact::solve_exact_dp;
 use scs2approx::greedy::{greedy_adversarial_ties, solve_greedy};
-use scs2approx::improve::{improve_or_opt, improve_or_opt_plus, trim_superstring};
+use scs2approx::improve::{improve_or_opt, improve_or_opt_plus, merge_order, trim_superstring};
 use scs2approx::instances::{counterexample_instance, gap_word, random_instance};
 use scs2approx::rng::Rng;
 use scs2approx::solver::solve_scs_2approx;
@@ -1190,4 +1190,68 @@ fn cyclic_dna_rc_bounds_and_exact_milp_match_dp() {
             assert_eq!(milp.final_lb, opt, "trial {}: MILP final_lb != OPT", trial);
         }
     }
+}
+
+#[test]
+fn sparse_or3opt_reaches_a_true_segment_swap_optimum() {
+    use scs2approx::linear::{preprocess_linear, solve_greedy_candidates};
+    use scs2approx::sparse3opt::improve_order_sparse;
+
+    let len_of = |req: &[Vec<u8>], idx: &[usize]| {
+        merge_order(&idx.iter().map(|&i| req[i].clone()).collect::<Vec<_>>()).len()
+    };
+    let mut rng = Rng::new(20261231);
+    let mut moved = 0;
+    for _ in 0..400 {
+        let k = 2 + rng.gen_range(3) as u8;
+        let raw: Vec<Vec<u8>> = (0..3 + rng.gen_range(12))
+            .map(|_| (0..3 + rng.gen_range(8)).map(|_| b'a' + rng.gen_range(k as usize) as u8).collect())
+            .collect();
+        let req = preprocess_linear(&raw);
+        let n = req.len();
+        let (_, succ) = solve_greedy_candidates(&req, n);
+        for (u, list) in succ.iter().enumerate() {
+            let want = (0..n).filter(|&v| v != u && overlap(&req[u], &req[v]) > 0).count();
+            assert_eq!(list.len(), want);
+            assert!(list.windows(2).all(|w| w[0].1 >= w[1].1));
+            assert!(list.iter().all(|&(v, o)| overlap(&req[u], &req[v as usize]) == o as usize));
+        }
+        // Start from the sorted order, which is usually poor.
+        let start: Vec<usize> = (0..n).collect();
+        let (got, saved) = improve_order_sparse(&req, &start, &succ);
+        let mut perm = got.clone();
+        perm.sort_unstable();
+        assert_eq!(perm, start);
+        let best = len_of(&req, &got);
+        assert_eq!(best + saved, len_of(&req, &start));
+        moved += (saved > 0) as usize;
+        // No exchange of two adjacent runs may shorten the result, unless only one of its new
+        // joins overlaps: the candidate lists cannot point at the other two cuts.
+        let join = |x: Option<&usize>, y: Option<&usize>| match (x, y) {
+            (Some(&x), Some(&y)) => overlap(&req[x], &req[y]),
+            _ => 0,
+        };
+        for a in 0..n {
+            for b in a + 1..n {
+                for c in b + 1..=n {
+                    let mut alt = got.clone();
+                    alt[a..c].rotate_left(b - a);
+                    let before = a.checked_sub(1).map(|i| &got[i]);
+                    let joins = [
+                        join(before, Some(&got[b])),
+                        join(Some(&got[c - 1]), Some(&got[a])),
+                        join(Some(&got[b - 1]), got.get(c)),
+                    ];
+                    if joins.iter().filter(|&&o| o > 0).count() >= 2 {
+                        assert!(len_of(&req, &alt) >= best, "missed a move: {joins:?}");
+                    }
+                }
+            }
+        }
+        // A truncated candidate list must still never lengthen the result.
+        let (_, short) = solve_greedy_candidates(&req, 2);
+        let (idx, saved) = improve_order_sparse(&req, &start, &short);
+        assert_eq!(len_of(&req, &idx) + saved, len_of(&req, &start));
+    }
+    assert!(moved > 200);
 }
