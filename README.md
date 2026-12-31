@@ -343,8 +343,8 @@ the `scs-certify` CLI additionally runs sparse Or-3opt at any size, `Or-Opt` for
 
 ### 7. Head-to-head comparison against other implementations
 
-**The `scs2` results here are for v0.3.0 on inputs up to 7 million characters. [Section 13](#13-against-practical-scs-2opt-v060) is current and includes larger inputs where
-`scs2` is shorter or faster.**
+**The `scs2` results here are for v0.3.0 on inputs up to 7 million characters. [Section 13](#13-against-practical-scs-2opt) is current and includes larger inputs, some where
+`scs2` is faster.**
 
 ![Head-to-head speedup and certified gap](figures/h2h_benchmark.svg)
 
