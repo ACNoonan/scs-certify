@@ -38,6 +38,9 @@ certify/                  CLI binary (scs-certify) and certify_bench claim
   certify_bench.rs          claim: W_sam, LB_Rauzy, M_0 Multi-Cut, and exact BnB scaling and separation
   certify_bench_RESULTS.txt deterministic output, committed
   certify_bench_TIMINGS.txt wall-clock times from one machine, committed, expected to differ
+h2h_lazy_scs/             claim: output no longer than lazy-scs on 15 datasets
+  bench.py                  runs both tools and checks every output; needs the lazy-scs binary and
+                            RefSeq files, so reproduce.sh does not run it
 
 <other claims>/           same layout: <claim>.rs, <claim>_RESULTS.txt, <claim>_TIMINGS.txt
 

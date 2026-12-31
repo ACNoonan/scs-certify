@@ -3,7 +3,13 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore: ["packaging/**", "**.md"]
   pull_request:
+
+# A newer push replaces the queued run, so waits for macOS runners don't pile up.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:

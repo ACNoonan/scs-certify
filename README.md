@@ -1,49 +1,43 @@
 # scs-certify
 
-A zero-dependency Rust library and CLI (`scs-certify`) for **Shortest Common Superstring**
-(SCS) with per-instance lower-bound optimality certificates.
-
-It implements the polynomial-time 2-approximation from OpenAI's paper
-[*A Polynomial-Time 2-Approximation for Shortest Common Superstring*](https://github.com/openai/math/tree/main/preprints/A-Polynomial-Time-2-Approximation-for-Shortest-Common-Superstring-September-24-2026)
-(September 24, 2026), alongside linear-memory bounds, a multi-cut cycle-opening solver,
-an exact branch-and-bound mode, and a linear-time containment verifier:
-
-- **Forced-count lower bounds:** `W` (paper), `W_max` (exact full period rule in `O(L)`
-  memory on the Generalized Suffix Automaton, plus full-trie reference), `W_comp`, and
-  `W_sam` (`O(L)` fast-path bound, plus an exact `O(n + B*k)` 2-bit De Bruijn fast path
-  for equal-length ACGT `k`-mers with `2 <= k <= 64`).
-- **Component-Rauzy lower bound (`LB_Rauzy`):** exact `O(N alpha(n))` time and `O(N)`
-  memory via SA-IS, Kasai LCP, and a downward DSU sweep, without enumerating substrings.
-- **Exact Sparse Branch-and-Cut MILP and Held-Karp BnB (`--exact`):** pure-Rust bounded-variable
-  Dual Simplex + fractional Dijkstra cycle separation over the sparse positive-overlap graph `E_+`
-  with zero floating-point trust (every pruning bound and Farkas infeasibility proof is verified in
-  exact `i128` integer arithmetic via Neumaier–Shcherbina dual certification), plus exact `i64`
-  Held-Karp Lagrangian ATSP Branch-and-Bound fallback for dense graphs.
-- **Biological variants (`--cyclic`, `--rc`, and `--cyclic --rc`):** circular genome/plasmid
-  SCS (`W_sam_1`, `CC_cyc`, `HK_dual_cyc`, closed 2-bit De Bruijn Euler tour, exact wrap
-  verifier), double-stranded DNA reverse-complement SCS (`W_sam_RC`, `AP_RC`, depot-free
-  `2n x 2n` `HK_dual_RC`, strand-disjoint component collapse, exact `W + '#' + rc(W)` verifier),
-  and combined circular double-stranded DNA SCS (`--cyclic --rc`: `W_sam_RC_cyc`, `AP_cyc_RC`,
-  exact `i128`-certified Circular DNA-RC Sparse MILP, exact wrap-around RC verifier).
-- **Streaming 2-bit `k`-mer ingestion & FMSI masks (`--kmers <k>`, `--out-masked`):** streams
-  FASTA/FASTQ bases directly into 2-bit `u64`/`u128` De Bruijn and bidirected simplitig tables
-  with zero per-`k`-mer heap allocation, emitting verified `min-one` / `max-one` case-masked FASTA
-  (zero GLPK dependency).
-- **Substring complexity (`--delta`):** exact `O(L)` SAM spectrum `|V_m|`, `delta_sup = max_m |V_m|`,
-  exact reduced rational Kempa–Prezza `delta_KP = max_m (|V_m| / m)`, and `LB_V` for both the
-  input set and the certified superstring.
-- **Heuristics:** 2-approximation + trim + `O(n)` cyclic rotation + Or-Opt/Or-Opt+,
-  `O(L)` Aho-Corasick Greedy, and `M_0` Multi-Cut cycle opening.
-- **Verification:** `O(L + |T|)` Aho-Corasick check that every output contains every input
-  string, plus exact `u128` rational gap reporting.
-
-No dependencies. Stable Rust.
+Give it a pile of strings. It finds a short string that contains all of them, and tells you
+how far that answer can be from the shortest one possible. Often the answer is zero.
 
 ```bash
-cargo install scs-certify                          # install CLI from crates.io
+cargo install scs-certify
+printf "GATTACA\nTACAGA\nAGATT\n" | scs-certify
+```
+
+```
+AGATTACAGA
+status:       CERTIFIED OPTIMAL (0% gap)
+length:       10
+lower_bound:  10
+```
+
+(Summary shortened.) The problem is called Shortest Common Superstring, and it is NP-hard.
+For each input, `scs-certify` computes a lower bound that no superstring can beat. When its
+answer meets that bound, the answer is proven shortest. When it doesn't, you get the
+remaining gap.
+
+On reads covering the whole 4.64 Mb *E. coli* genome (309,443 reads, 46.4 million
+characters), its answer is within 53 characters, or 0.0012%, of the shortest possible. That
+run took 44 seconds and 5.3 GB of memory ([section 11](#11-against-lazy-scs)).
+
+It is a Rust library and command line tool with no dependencies. It works on any text and has
+extra modes for DNA: k-mers, circular genomes and reverse complements. It is not a genome
+assembler, because it assumes the reads contain no errors.
+
+```bash
 scs-certify genome.fa --kmers 31 --acgt --out-fasta superstring.fa
 scs-certify --self-test
 ```
+
+It builds on OpenAI's
+[*A Polynomial-Time 2-Approximation for Shortest Common Superstring*](https://github.com/openai/math/tree/main/preprints/A-Polynomial-Time-2-Approximation-for-Shortest-Common-Superstring-September-24-2026)
+(September 24, 2026). The paper's guarantee of at most twice the optimum holds here only on
+smaller inputs, where the full algorithm runs. Above that size you rely on the per-input
+bound; see [Limits](#limits).
 
 From a local clone:
 
@@ -119,6 +113,37 @@ DNA), `--exact` (pure-Rust exact Sparse MILP for `|E_+| <= 600` plus Held-Karp B
 `--out-masked <file>`, `--mask-mode min|max`, `--no-greedy`, `--no-multicut`, `--self-test`, `--help`.
 `scs-certify` checks containment of every raw input string before printing a result and
 reports exact rational ratio (`len / lb`) and gap (`(len - lb) / lb`) in `u128` arithmetic.
+
+## What is implemented
+
+- **Forced-count lower bounds:** `W` (paper), `W_max` (exact full period rule in `O(L)`
+  memory on the Generalized Suffix Automaton, plus full-trie reference), `W_comp`, and
+  `W_sam` (`O(L)` fast-path bound, plus an exact `O(n + B*k)` 2-bit De Bruijn fast path
+  for equal-length ACGT `k`-mers with `2 <= k <= 64`).
+- **Component-Rauzy lower bound (`LB_Rauzy`):** exact `O(N alpha(n))` time and `O(N)`
+  memory via SA-IS, Kasai LCP, and a downward DSU sweep, without enumerating substrings.
+- **Exact Sparse Branch-and-Cut MILP and Held-Karp BnB (`--exact`):** pure-Rust bounded-variable
+  Dual Simplex + fractional Dijkstra cycle separation over the sparse positive-overlap graph `E_+`
+  with zero floating-point trust (every pruning bound and Farkas infeasibility proof is verified in
+  exact `i128` integer arithmetic via Neumaier–Shcherbina dual certification), plus exact `i64`
+  Held-Karp Lagrangian ATSP Branch-and-Bound fallback for dense graphs.
+- **Biological variants (`--cyclic`, `--rc`, and `--cyclic --rc`):** circular genome/plasmid
+  SCS (`W_sam_1`, `CC_cyc`, `HK_dual_cyc`, closed 2-bit De Bruijn Euler tour, exact wrap
+  verifier), double-stranded DNA reverse-complement SCS (`W_sam_RC`, `AP_RC`, depot-free
+  `2n x 2n` `HK_dual_RC`, strand-disjoint component collapse, exact `W + '#' + rc(W)` verifier),
+  and combined circular double-stranded DNA SCS (`--cyclic --rc`: `W_sam_RC_cyc`, `AP_cyc_RC`,
+  exact `i128`-certified Circular DNA-RC Sparse MILP, exact wrap-around RC verifier).
+- **Streaming 2-bit `k`-mer ingestion & FMSI masks (`--kmers <k>`, `--out-masked`):** streams
+  FASTA/FASTQ bases directly into 2-bit `u64`/`u128` De Bruijn and bidirected simplitig tables
+  with zero per-`k`-mer heap allocation, emitting verified `min-one` / `max-one` case-masked FASTA
+  (zero GLPK dependency).
+- **Substring complexity (`--delta`):** exact `O(L)` SAM spectrum `|V_m|`, `delta_sup = max_m |V_m|`,
+  exact reduced rational Kempa–Prezza `delta_KP = max_m (|V_m| / m)`, and `LB_V` for both the
+  input set and the certified superstring.
+- **Heuristics:** 2-approximation + trim + `O(n)` cyclic rotation + Or-Opt/Or-Opt+,
+  `O(L)` Aho-Corasick Greedy, and `M_0` Multi-Cut cycle opening.
+- **Verification:** `O(L + |T|)` Aho-Corasick check that every output contains every input
+  string, plus exact `u128` rational gap reporting.
 
 ## Components
 
@@ -450,6 +475,48 @@ every output masked FASTA independently decoded with `0` FN and `0` FP):
   reduced rational Kempa–Prezza `delta_KP = max_m (|V_m| / m)`, total distinct substrings `|V|`,
   and `LB_V = max_m (|V_m| + m - 1)` for both input strings and the certified output superstring.
 
+### 11. Against `lazy-scs`
+
+[h2h_lazy_scs/lazy_scs_RESULTS.txt](h2h_lazy_scs/lazy_scs_RESULTS.txt).
+[lazy-scs](https://github.com/nurric-ai/lazy-scs) (`4ee8672`) is another Rust implementation
+of the same paper that also reports a lower bound for each input. Both tools read the same
+files, and the benchmark script checked separately that every output contains every input.
+A length in bold is proven shortest by that tool's own bound.
+
+| Dataset | strings | `scs-certify` length | `lazy-scs` length | `scs-certify` | `lazy-scs` |
+|---|---:|---:|---:|---:|---:|
+| `phiX174_k31_full` | 5,356 | **5,386** | **5,386** | 5 ms / 4 MB | 28 ms / 24 MB |
+| `HTT_human_k31_full` | 13,436 | **13,468** | 13,471 | 6 ms / 5 MB | 83 ms / 51 MB |
+| `SARS2_k31_full` | 29,871 | **29,901** | 29,930 | 11 ms / 8 MB | 250 ms / 106 MB |
+| `Scer_chrI_k31_full` | 226,993 | **227,910** | 228,140 | 70 ms / 44 MB | 2.99 s / 715 MB |
+| `HTT_SpCas9_23nt` | 948 | **10,047** | 11,745 | 5 ms / 5 MB | 13 ms / 9 MB |
+| `SARS2_reads_3k_r100` | 3,000 | **29,880** | **29,880** | 19 ms / 25 MB | 81 ms / 49 MB |
+| `Scer_chrI_23k_r100` | 23,000 | **229,664** | 230,000 | 470 ms / 196 MB | 1.17 s / 339 MB |
+| `Ecoli_30kb_10x_r150` | 2,000 | **29,959** | **29,959** | 20 ms / 26 MB | 82 ms / 50 MB |
+| `Ecoli_100kb_10x_r150` | 6,667 | **99,993** | **99,993** | 80 ms / 78 MB | 382 ms / 154 MB |
+| `Ecoli_300kb_10x_r150` | 20,000 | **298,883** | 299,018 | 379 ms / 268 MB | 1.56 s / 446 MB |
+| `Chukhin_r4_P8` | 20 | **698** | 871 | 3 ms / 3 MB | 4 ms / 3 MB |
+| `Chukhin_r6_P21` | 30 | **1,796** | 2,317 | 4 ms / 3 MB | 5 ms / 4 MB |
+| `LocalTrap_k8` | 6 | **35** | 51 | 2 ms / 3 MB | 2 ms / 2 MB |
+| `HiFi_VNTR_n500_r1000` | 500 | **89,390** | 90,222 | 64 ms / 48 MB | 176 ms / 94 MB |
+| `Ecoli_full_10x_r150` | 309,443 | 4,602,071 | 4,602,949 | 43.52 s / 5,266 MB | 47.08 s / 6,794 MB |
+
+- **Length:** `scs-certify` is shorter on 11 of 15 and ties on the other 4.
+- **Proven shortest:** 14 of 15 for `scs-certify`, 4 of 15 for `lazy-scs`.
+- **Lower bound:** the same on 11 of 15, higher for `scs-certify` on 4. Most of the
+  difference in length comes from the search for a short answer, not from the bound.
+- **Speed:** on one core, `scs-certify` is 2.5 to 4.8 times faster on the read sets up to
+  3 million characters, and 43 times faster on the yeast 31-mers, which take its k-mer fast
+  path. On the full *E. coli* genome the two are close: 43.5 s against 47.1 s, one run each.
+- **What `lazy-scs` has that this does not:** its output is at most twice the optimum at every
+  input size, and the core of its lower-bound argument is checked in Lean. Here that guarantee
+  stops above the size cutoff in [Limits](#limits).
+
+We chose these datasets, and the two `Chukhin` rows and `LocalTrap_k8` are built to be hard.
+Times are medians of 5 interleaved runs pinned to one core of an AMD Ryzen AI MAX+ 395, except
+the full genome (one run, default threading). `./reproduce.sh` does not rebuild this section;
+[h2h_lazy_scs/bench.py](h2h_lazy_scs/bench.py) does, given both binaries and the RefSeq files.
+
 ## Limits
 
 - **Worst-case 2x guarantee applies only when the full-trie 2-approximation runs; `euler_sam`
@@ -498,6 +565,9 @@ READMEs):
 
 - [rob-p/practical-scs-2opt](https://github.com/rob-p/practical-scs-2opt), Rust and Python:
   computes the counts on prefixes and suffixes only and reports inputs of 10^7 characters in seconds.
+- [nurric-ai/lazy-scs](https://github.com/nurric-ai/lazy-scs), Rust and Python: suffix-automaton
+  counts with periodic rules added only when needed, a lower bound for each input, and a Lean
+  proof of the bound's core. Compared in [section 11](#11-against-lazy-scs).
 - [MicaelZaretsky/scs2core](https://github.com/MicaelZaretsky/scs2core), C and Python.
 - [bkarak/shortest-superstring-js](https://github.com/bkarak/shortest-superstring-js), JavaScript.
 - [buberlo/veriscs](https://github.com/buberlo/veriscs), an executable packaging of the Lean proof

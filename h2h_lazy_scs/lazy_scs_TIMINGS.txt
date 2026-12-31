@@ -1,0 +1,36 @@
+# AMD Ryzen AI MAX+ 395, Linux, idle machine, rustc 1.97.1. scs-certify v0.6.0 (09100c2), lazy-scs 4ee8672.
+# Medians of 5 interleaved runs, both tools pinned to one core
+dataset	certify_ms	certify_mb	lazy_ms	lazy_mb
+phiX174_k31_full	5	4	28	24
+HTT_human_k31_full	6	5	83	51
+SARS2_k31_full	11	8	250	106
+Scer_chrI_k31_full	70	44	2993	715
+HTT_SpCas9_23nt	5	5	13	9
+SARS2_reads_3k_r100	19	25	81	49
+Scer_chrI_23k_r100	470	196	1169	339
+Ecoli_30kb_10x_r150	20	26	82	50
+Ecoli_100kb_10x_r150	80	78	382	154
+Ecoli_300kb_10x_r150	379	268	1556	446
+Chukhin_r4_P8	3	3	4	3
+Chukhin_r6_P21	4	3	5	4
+LocalTrap_k8	2	3	2	2
+HiFi_VNTR_n500_r1000	64	48	176	94
+# Medians of 5 interleaved runs, default threading
+dataset	certify_ms	certify_mb	lazy_ms	lazy_mb
+phiX174_k31_full	5	4	38	24
+HTT_human_k31_full	9	5	111	51
+SARS2_k31_full	14	8	264	105
+Scer_chrI_k31_full	94	43	3018	715
+HTT_SpCas9_23nt	5	5	13	9
+SARS2_reads_3k_r100	27	25	82	49
+Scer_chrI_23k_r100	474	195	1193	339
+Ecoli_30kb_10x_r150	21	26	92	50
+Ecoli_100kb_10x_r150	84	78	397	154
+Ecoli_300kb_10x_r150	392	268	1608	446
+Chukhin_r4_P8	2	3	3	3
+Chukhin_r6_P21	2	3	6	4
+LocalTrap_k8	2	3	1	2
+HiFi_VNTR_n500_r1000	80	48	183	94
+# One run, default threading
+dataset	certify_ms	certify_mb	lazy_ms	lazy_mb
+Ecoli_full_10x_r150	43523	5266	47084	6794
