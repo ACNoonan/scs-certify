@@ -939,3 +939,255 @@ fn kmer_rc_fastpath_and_fmsi_mask_invariants() {
         assert_eq!(masked.len(), krc.superstring.len());
     }
 }
+
+#[test]
+fn streaming_2bit_kmer_ingestion_matches_extracted_exact() {
+    use scs2approx::kmer::{solve_kmer_dbg, solve_kmer_dbg_from_seqs};
+    use scs2approx::kmer_rc::{
+        format_masked_superstring, format_masked_superstring_from_seqs, solve_kmer_dbg_rc,
+        solve_kmer_dbg_rc_from_seqs, MaskMode,
+    };
+    use scs2approx::linear::preprocess_linear;
+    use scs2approx::variants::verify_all_contained_rc;
+
+    let mut rng = Rng::new(2061);
+    for &k in &[4usize, 15, 31, 32, 33, 63] {
+        // Multi-contig sequence with lowercase bases and 'N' gaps to exercise acgt_only streaming.
+        let mut seqs: Vec<Vec<u8>> = Vec::new();
+        for c in 0..3 {
+            let mut s = Vec::with_capacity(k + 50);
+            for i in 0..(k + 45) {
+                if i == k + 10 && c == 1 {
+                    s.push(b'N');
+                } else {
+                    let b = b"ACGTacgt"[(rng.next_u64() as usize) & 7];
+                    s.push(b);
+                }
+            }
+            seqs.push(s);
+        }
+
+        // Reference extraction (acgt_only = true).
+        let mut extracted: Vec<Vec<u8>> = Vec::new();
+        for s in &seqs {
+            let up: Vec<u8> = s.iter().map(|b| b.to_ascii_uppercase()).collect();
+            let mut run = 0usize;
+            for (i, &b) in up.iter().enumerate() {
+                if matches!(b, b'A' | b'C' | b'G' | b'T') {
+                    run += 1;
+                    if run >= k {
+                        extracted.push(up[i + 1 - k..=i].to_vec());
+                    }
+                } else {
+                    run = 0;
+                }
+            }
+        }
+        extracted.sort();
+        extracted.dedup();
+        let req = preprocess_linear(&extracted);
+
+        // Unidirectional streaming vs extracted.
+        let st_u = solve_kmer_dbg_from_seqs(&seqs, k, true).expect("streaming u failed");
+        let ex_u = solve_kmer_dbg(&req).expect("extracted u failed");
+        assert_eq!(st_u.n_unique, req.len());
+        assert_eq!(st_u.w_sam, ex_u.w_sam);
+        assert_eq!(st_u.w_sam_1, ex_u.w_sam_1);
+        assert_eq!(st_u.superstring.len(), ex_u.superstring.len());
+        let (mu_s, ones_us) = format_masked_superstring_from_seqs(
+            &st_u.superstring, &seqs, k, true, false, MaskMode::MinOnes,
+        ).unwrap();
+        let (mu_e, ones_ue) = format_masked_superstring(
+            &st_u.superstring, &req, false, MaskMode::MinOnes,
+        ).unwrap();
+        assert_eq!(mu_s, mu_e);
+        assert_eq!(ones_us, ones_ue);
+
+        // Bidirectional RC streaming vs extracted.
+        let st_r = solve_kmer_dbg_rc_from_seqs(&seqs, k, true).expect("streaming rc failed");
+        let ex_r = solve_kmer_dbg_rc(&req).expect("extracted rc failed");
+        assert_eq!(st_r.n_canon, ex_r.n_canon);
+        assert_eq!(st_r.w_sam_rc, ex_r.w_sam_rc);
+        assert_eq!(st_r.w_sam_rc_cyc, ex_r.w_sam_rc_cyc);
+        assert!(verify_all_contained_rc(&st_r.superstring, &req).is_ok());
+        let (mr_s, ones_rs) = format_masked_superstring_from_seqs(
+            &st_r.superstring, &seqs, k, true, true, MaskMode::MinOnes,
+        ).unwrap();
+        let (mr_e, ones_re) = format_masked_superstring(
+            &st_r.superstring, &req, true, MaskMode::MinOnes,
+        ).unwrap();
+        assert_eq!(mr_s, mr_e);
+        assert_eq!(ones_rs, ones_re);
+
+        // Negative control: `!acgt_only` on a sequence containing 'N' MUST return None!
+        assert!(solve_kmer_dbg_from_seqs(&seqs, k, false).is_none());
+        assert!(solve_kmer_dbg_rc_from_seqs(&seqs, k, false).is_none());
+    }
+}
+
+#[test]
+fn sam_substring_complexity_matches_naive_exact() {
+    use scs2approx::linear::preprocess_linear;
+    use scs2approx::sam::build_sam_model;
+    use std::collections::HashSet;
+
+    let mut rng = Rng::new(2062);
+    for trial in 0..100 {
+        let sigma = if trial % 3 == 0 {
+            2
+        } else if trial % 3 == 1 {
+            4
+        } else {
+            8
+        };
+        let n = 1 + (rng.next_u64() as usize % 12);
+        let mut raw = Vec::with_capacity(n);
+        for _ in 0..n {
+            let len = 2 + (rng.next_u64() as usize % 14);
+            let mut s = Vec::with_capacity(len);
+            for _ in 0..len {
+                s.push(b'A' + ((rng.next_u64() as usize % sigma) as u8));
+            }
+            raw.push(s);
+        }
+        let max_len = raw.iter().map(|s| s.len()).max().unwrap_or(0);
+        let mut naive_v = vec![0usize; max_len + 1];
+        for m in 1..=max_len {
+            let mut set: HashSet<&[u8]> = HashSet::new();
+            for s in &raw {
+                if s.len() >= m {
+                    for w in s.windows(m) {
+                        set.insert(w);
+                    }
+                }
+            }
+            naive_v[m] = set.len();
+        }
+        let req = preprocess_linear(&raw);
+        let spec = build_sam_model(&req).substring_complexity_spectrum();
+        assert_eq!(spec.v_counts, naive_v, "trial {} |V_m| mismatch", trial);
+        let exp_tot: usize = naive_v[1..].iter().sum();
+        assert_eq!(spec.total_distinct, exp_tot);
+        let exp_dsup = naive_v[1..].iter().copied().max().unwrap_or(0);
+        assert_eq!(spec.delta_sup, exp_dsup);
+        let exp_lb = (1..=max_len).map(|m| naive_v[m] + m - 1).max().unwrap_or(0);
+        assert_eq!(spec.lb_from_v, exp_lb);
+        // Exact rational Kempa-Prezza check: delta_kp >= |V_m| / m for every m.
+        for m in 1..=max_len {
+            assert!(
+                spec.delta_kp_num * (m as u128) >= (naive_v[m] as u128) * spec.delta_kp_den,
+                "trial {} delta_kp violated at m={}",
+                trial,
+                m
+            );
+        }
+    }
+}
+
+#[test]
+fn cyclic_dna_rc_bounds_and_exact_milp_match_dp() {
+    use scs2approx::milp::solve_exact_milp_cyclic_rc;
+    use scs2approx::variants::{
+        certify_cyclic_rc, compute_w_sam_rc_cyc, preprocess_rc, reverse_complement,
+        solve_exact_dp_cyclic_rc, verify_all_contained_cyclic_rc,
+    };
+
+    let mut rng = Rng::new(2063);
+    // 1. Explicit edge cases: single periodic palindrome, tandem pair, exact circular RC fold.
+    let edge_cases: Vec<Vec<Vec<u8>>> = vec![
+        vec![b"ATATAT".to_vec()],
+        vec![b"ATAT".to_vec(), b"TATA".to_vec()],
+        vec![b"AAAACCCC".to_vec(), b"TTTTGGGG".to_vec()],
+        vec![b"ACGTAC".to_vec(), b"CGTACG".to_vec(), b"GTACGT".to_vec()],
+    ];
+    for reads in edge_cases {
+        let opt = solve_exact_dp_cyclic_rc(&reads).unwrap();
+        let cert = certify_cyclic_rc(&reads, true, true).unwrap();
+        assert_eq!(cert.superstring.len(), opt);
+        assert_eq!(cert.lb, opt);
+        assert!(verify_all_contained_cyclic_rc(&cert.superstring, &reads).is_ok());
+        // Negative control: deleting 1 byte must fail cyclic RC containment when OPT >= 2.
+        if opt >= 2 {
+            assert!(
+                verify_all_contained_cyclic_rc(&cert.superstring[..opt - 1], &reads).is_err(),
+                "1-byte truncated optimal circular RC string must fail containment"
+            );
+        }
+    }
+
+    // 2. 200 random DNA instances (mixed-length + equal-length k-mers + palindromes) vs Exact DP.
+    for trial in 0..200 {
+        let n = 1 + (rng.next_u64() as usize % 6);
+        let eq_mode = trial % 2 == 0;
+        let eq_k = 4 + (rng.next_u64() as usize % 5);
+        let mut reads = Vec::with_capacity(n);
+        for _ in 0..n {
+            let len = if eq_mode {
+                eq_k
+            } else {
+                4 + (rng.next_u64() as usize % 6)
+            };
+            let mut s = Vec::with_capacity(len);
+            for _ in 0..len {
+                s.push(b"ACGT"[(rng.next_u64() as usize) & 3]);
+            }
+            // Inject occasional palindrome on even lengths.
+            if len % 2 == 0 && (rng.next_u64() & 7) == 0 {
+                let half = s[..len / 2].to_vec();
+                let mut pal = half.clone();
+                pal.extend_from_slice(&reverse_complement(&half).unwrap());
+                s = pal;
+            }
+            reads.push(s);
+        }
+
+        let opt = solve_exact_dp_cyclic_rc(&reads).unwrap();
+        let req = preprocess_rc(&reads).unwrap();
+        let w_cyc = compute_w_sam_rc_cyc(&req);
+        assert!(
+            w_cyc <= opt,
+            "trial {}: W_sam_RC_cyc ({}) > OPT_cyc_RC ({})",
+            trial,
+            w_cyc,
+            opt
+        );
+
+        let cert = certify_cyclic_rc(&reads, true, true).unwrap();
+        assert!(
+            verify_all_contained_cyclic_rc(&cert.superstring, &reads).is_ok(),
+            "trial {}: cyclic_rc containment failed",
+            trial
+        );
+        assert!(
+            cert.lb <= opt && opt <= cert.superstring.len(),
+            "trial {}: invalid bracket LB={} OPT={} |W|={}",
+            trial,
+            cert.lb,
+            opt,
+            cert.superstring.len()
+        );
+        assert_eq!(
+            cert.superstring.len(),
+            opt,
+            "trial {}: exact cyclic_rc did not hit OPT ({} != {})",
+            trial,
+            cert.superstring.len(),
+            opt
+        );
+        assert_eq!(
+            cert.lb,
+            opt,
+            "trial {}: exact cyclic_rc LB did not certify OPT ({} != {})",
+            trial,
+            cert.lb,
+            opt
+        );
+
+        // Direct MILP verification as well.
+        if let Some(milp) = solve_exact_milp_cyclic_rc(&reads, None, 600, 10_000, 5_000.0).unwrap() {
+            assert!(milp.proven_optimal, "trial {}: MILP not proven optimal", trial);
+            assert_eq!(milp.best_len, opt, "trial {}: MILP best_len != OPT", trial);
+            assert_eq!(milp.final_lb, opt, "trial {}: MILP final_lb != OPT", trial);
+        }
+    }
+}

@@ -2649,7 +2649,7 @@ pub fn certify_rc(
         // DNA-RC superstring and resolves tandem repeat loops optimally where greedy simplitigs lose.
         if krc.superstring.len() > krc.w_sam_rc
             && raw_reads.len() <= 60_000
-            && krc.n_canon.saturating_mul(100) >= raw_reads.len().saturating_mul(98)
+            && krc.n_canon.saturating_mul(100) >= krc.n_fwd_unique.saturating_mul(98)
         {
             if let Some(udbg) = solve_kmer_dbg(raw_reads) {
                 if udbg.superstring.len() < krc.superstring.len() {
@@ -2897,6 +2897,604 @@ pub fn certify_rc(
         n_req: n,
         w_sam_rc,
         ap_rc_lb,
+        lb,
+        lb_source,
+        winner,
+        bnb_nodes,
+        bnb_ms,
+        ms: t0.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
+// ============================================================================
+// Variant 3: Circular Double-Stranded DNA SCS (--cyclic --rc)
+// ============================================================================
+
+/// Exact `O(L + 2(|W| + max_len))` circular double-stranded containment verifier: checks that
+/// every non-empty raw DNA read `s` (normalized to uppercase ACGT) appears as a contiguous
+/// substring of either the cyclic wrap `W^infty` or `(rc(W))^infty`.
+pub fn verify_all_contained_cyclic_rc(
+    circular: &[u8],
+    raw_reads: &[Vec<u8>],
+) -> Result<(), String> {
+    let mut upper_raw: Vec<Vec<u8>> = Vec::with_capacity(raw_reads.len());
+    let mut max_len = 0usize;
+    for (idx, r) in raw_reads.iter().enumerate() {
+        if r.is_empty() {
+            continue;
+        }
+        let mut u = Vec::with_capacity(r.len());
+        for &b in r {
+            let ub = b.to_ascii_uppercase();
+            if !matches!(ub, b'A' | b'C' | b'G' | b'T') {
+                return Err(format!("Non-ACGT byte in raw read #{}", idx));
+            }
+            u.push(ub);
+        }
+        max_len = max_len.max(u.len());
+        upper_raw.push(u);
+    }
+    if upper_raw.is_empty() {
+        return Ok(());
+    }
+    if circular.is_empty() {
+        return Err("Empty circular superstring cannot contain non-empty reads".to_string());
+    }
+    let sup_up: Vec<u8> = circular.iter().map(|b| b.to_ascii_uppercase()).collect();
+    let rc_sup = reverse_complement(&sup_up)?;
+    let target_len = sup_up.len() + max_len - 1;
+    let mut combined = Vec::with_capacity(target_len * 2 + 1);
+    let mut pushed = 0usize;
+    while pushed < target_len {
+        let take = (target_len - pushed).min(sup_up.len());
+        combined.extend_from_slice(&sup_up[..take]);
+        pushed += take;
+    }
+    combined.push(b'#');
+    pushed = 0;
+    while pushed < target_len {
+        let take = (target_len - pushed).min(rc_sup.len());
+        combined.extend_from_slice(&rc_sup[..take]);
+        pushed += take;
+    }
+    verify_all_contained_linear(&combined, &upper_raw).map_err(|idx| {
+        format!(
+            "Circular RC containment check failed: input read #{} (and its rc) missing",
+            idx
+        )
+    })
+}
+
+/// Assembles the circular DNA superstring for a closed oriented cycle `order_2n` on `all_2n`.
+pub(crate) fn assemble_cyclic_rc_order(all_2n: &[Vec<u8>], order_2n: &[usize]) -> Vec<u8> {
+    let k = order_2n.len();
+    if k == 0 {
+        return Vec::new();
+    }
+    if k == 1 {
+        return cyclic_single_string(&all_2n[order_2n[0]]);
+    }
+    let mut out = Vec::new();
+    for t in 0..k {
+        let a = &all_2n[order_2n[t]];
+        let b = &all_2n[order_2n[(t + 1) % k]];
+        let ov = overlap(a, b);
+        out.extend_from_slice(&a[..a.len() - ov]);
+    }
+    out
+}
+
+fn cyclic_rc_order_length(all_2n: &[Vec<u8>], ov2: &[u32], order_2n: &[usize]) -> usize {
+    let m = all_2n.len();
+    let k = order_2n.len();
+    if k == 0 {
+        return 0;
+    }
+    if k == 1 {
+        return cyclic_single_string(&all_2n[order_2n[0]]).len();
+    }
+    let mut total = 0usize;
+    for t in 0..k {
+        let u = order_2n[t];
+        let v = order_2n[(t + 1) % k];
+        total += all_2n[u].len() - (ov2[u * m + v] as usize);
+    }
+    total
+}
+
+/// Exact `O(L)` circular double-stranded SAM lower bound:
+/// `W_sam_RC_cyc = max(n_eq_canon, max_{1 <= l <= max_len, S_2(l) > 0} ceil(S_2(l) / 2)) <= OPT_cyc_RC`.
+pub fn compute_w_sam_rc_cyc(req: &[Vec<u8>]) -> usize {
+    if req.is_empty() {
+        return 0;
+    }
+    if req.len() == 1 {
+        return cyclic_single_string(&req[0]).len();
+    }
+    let mut both: Vec<Vec<u8>> = Vec::with_capacity(req.len() * 2);
+    let eq_len = req[0].len();
+    let mut all_eq = true;
+    for s in req {
+        if s.len() != eq_len {
+            all_eq = false;
+        }
+        both.push(s.clone());
+        let rcs = reverse_complement(s).expect("req must be valid DNA");
+        if rcs != *s {
+            both.push(rcs);
+        }
+    }
+    let both_req = preprocess_linear(&both);
+    let sam = build_sam_model(&both_req);
+    let mut lb = sam.w_sam_rc_cyc_half();
+    if all_eq && req.len() > lb {
+        lb = req.len();
+    }
+    lb
+}
+
+/// Exact Held-Karp DP for Circular Double-Stranded DNA SCS (`n <= 10`, used as ground truth in tests).
+pub fn solve_exact_dp_cyclic_rc(raw_reads: &[Vec<u8>]) -> Result<usize, String> {
+    let req = preprocess_rc(raw_reads)?;
+    let n = req.len();
+    if n == 0 {
+        return Ok(0);
+    }
+    if n == 1 {
+        return Ok(cyclic_single_string(&req[0]).len());
+    }
+    assert!(n <= 10, "solve_exact_dp_cyclic_rc supports n <= 10");
+    let m = 2 * n;
+    let (all_2n, ov2, _) = build_doubled_overlaps(&req);
+    let mut cost = vec![vec![0usize; m]; m];
+    for u in 0..m {
+        for v in 0..m {
+            if (u % n) != (v % n) {
+                cost[u][v] = all_2n[u].len() - (ov2[u * m + v] as usize);
+            }
+        }
+    }
+    let full = 1usize << n;
+    let inf = usize::MAX / 4;
+    let mut dp = vec![vec![inf; m]; full];
+    // By cyclic rotation and W <-> rc(W) symmetry, fix pair 0 in forward orientation `0` as anchor.
+    dp[1][0] = 0;
+    for mask in 1..full {
+        if (mask & 1) == 0 {
+            continue;
+        }
+        for u in 0..m {
+            let cur = dp[mask][u];
+            if cur >= inf {
+                continue;
+            }
+            for p in 1..n {
+                if (mask & (1 << p)) == 0 {
+                    let nm = mask | (1 << p);
+                    for &v in &[p, n + p] {
+                        let cand = cur + cost[u][v];
+                        if cand < dp[nm][v] {
+                            dp[nm][v] = cand;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut best = inf;
+    for u in 0..m {
+        let cur = dp[full - 1][u];
+        if cur < inf && (u % n) != 0 {
+            best = best.min(cur + cost[u][0]);
+        }
+    }
+    Ok(best)
+}
+
+/// Cyclic strand-aware local search for Circular DNA-RC:
+/// single-read strand flips + bidirected block reversals (2-opt with strand flip, which preserves
+/// all internal overlaps) + cyclic Or-Opt(1..3) with both forward and flipped-reversed insertion.
+fn local_search_cyclic_rc(
+    n: usize,
+    _all_2n: &[Vec<u8>],
+    ov2: &[u32],
+    init: &[usize],
+    max_passes: usize,
+) -> Vec<usize> {
+    if n <= 1 {
+        return init.to_vec();
+    }
+    let m = 2 * n;
+    let flip = |u: usize| if u < n { u + n } else { u - n };
+    let mut ord = init.to_vec();
+    for _pass in 0..max_passes {
+        let mut improved = false;
+        // 1. Single-read strand flips (cyclic neighbors).
+        for i in 0..n {
+            let u = ord[i];
+            let fu = flip(u);
+            let prev = ord[(i + n - 1) % n];
+            let next = ord[(i + 1) % n];
+            let cur_ov = (ov2[prev * m + u] as i64) + (ov2[u * m + next] as i64);
+            let new_ov = (ov2[prev * m + fu] as i64) + (ov2[fu * m + next] as i64);
+            if new_ov > cur_ov {
+                ord[i] = fu;
+                improved = true;
+            }
+        }
+
+        // 2. Bidirected cyclic 2-opt: reverse segment ord[i..=j] AND flip every read in it!
+        //    Internal overlaps are invariant since ov(flip(b), flip(a)) == ov(a, b).
+        if n >= 3 && n <= 300 {
+            'outer2: for i in 0..n {
+                for len in 2..n {
+                    let j = (i + len - 1) % n;
+                    let a = ord[(i + n - 1) % n];
+                    let b = ord[i];
+                    let c = ord[j];
+                    let d = ord[(j + 1) % n];
+                    if a == c || d == b {
+                        continue;
+                    }
+                    let cur_ov = (ov2[a * m + b] as i64) + (ov2[c * m + d] as i64);
+                    let new_ov = (ov2[a * m + flip(c)] as i64) + (ov2[flip(b) * m + d] as i64);
+                    if new_ov > cur_ov {
+                        let mut seg = Vec::with_capacity(len);
+                        for k in 0..len {
+                            seg.push(flip(ord[(i + k) % n]));
+                        }
+                        seg.reverse();
+                        for k in 0..len {
+                            ord[(i + k) % n] = seg[k];
+                        }
+                        improved = true;
+                        break 'outer2;
+                    }
+                }
+            }
+        }
+
+        // 3. Cyclic Or-Opt(1..3) with both forward and flipped-reversed block orientations.
+        if n >= 4 && n <= 400 {
+            for blk in 1..=3usize {
+                if blk + 1 >= n {
+                    break;
+                }
+                let mut i = 0usize;
+                while i < n {
+                    let mut tmp = Vec::with_capacity(n);
+                    tmp.extend_from_slice(&ord[i..]);
+                    tmp.extend_from_slice(&ord[..i]);
+                    let first = tmp[0];
+                    let last = tmp[blk - 1];
+                    let left = tmp[n - 1];
+                    let right = tmp[blk];
+                    let rem_ov = (ov2[left * m + first] as i64) + (ov2[last * m + right] as i64)
+                        - (ov2[left * m + right] as i64);
+                    let mut best_gain = 0i64;
+                    let mut best_pos = NONE;
+                    let mut best_rev = false;
+                    let f_rev_first = flip(last);
+                    let f_rev_last = flip(first);
+                    for ins in (blk + 1)..n {
+                        let il = tmp[ins - 1];
+                        let ir = tmp[ins];
+                        let cut_ov = ov2[il * m + ir] as i64;
+                        let g_fwd = (ov2[il * m + first] as i64) + (ov2[last * m + ir] as i64)
+                            - cut_ov
+                            - rem_ov;
+                        if g_fwd > best_gain {
+                            best_gain = g_fwd;
+                            best_pos = ins;
+                            best_rev = false;
+                        }
+                        let g_rev = (ov2[il * m + f_rev_first] as i64)
+                            + (ov2[f_rev_last * m + ir] as i64)
+                            - cut_ov
+                            - rem_ov;
+                        if g_rev > best_gain {
+                            best_gain = g_rev;
+                            best_pos = ins;
+                            best_rev = true;
+                        }
+                    }
+                    if best_gain > 0 {
+                        let mut next_ord = Vec::with_capacity(n);
+                        next_ord.extend_from_slice(&tmp[blk..best_pos]);
+                        if best_rev {
+                            for &u in tmp[..blk].iter().rev() {
+                                next_ord.push(flip(u));
+                            }
+                        } else {
+                            next_ord.extend_from_slice(&tmp[..blk]);
+                        }
+                        next_ord.extend_from_slice(&tmp[best_pos..]);
+                        ord = next_ord;
+                        improved = true;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        }
+
+        if !improved {
+            break;
+        }
+    }
+    ord
+}
+
+/// Closes a linear superstring `w` by trimming its longest proper KMP border `pi[|w| - 1]`
+/// (`cyclic_single_string(w)`), returning the shorter circular string if it still covers all reads.
+fn close_linear_for_cyclic_rc(w: &[u8], raw_reads: &[Vec<u8>]) -> Vec<u8> {
+    if w.len() <= 1 {
+        return w.to_vec();
+    }
+    let trimmed = cyclic_single_string(w);
+    if trimmed.len() < w.len() && verify_all_contained_cyclic_rc(&trimmed, raw_reads).is_ok() {
+        return trimmed;
+    }
+    w.to_vec()
+}
+
+/// Combined certified Circular Double-Stranded DNA SCS result (`--cyclic --rc`).
+#[derive(Debug, Clone)]
+pub struct CyclicRcCertResult {
+    pub superstring: Vec<u8>,
+    pub n_raw: usize,
+    pub n_req: usize,
+    pub w_sam_rc_cyc: usize,
+    pub ap_cyc_rc_lb: Option<usize>,
+    pub lb: usize,
+    pub lb_source: &'static str,
+    pub winner: &'static str,
+    pub bnb_nodes: usize,
+    pub bnb_ms: f64,
+    pub ms: f64,
+}
+
+/// Certified Circular Double-Stranded DNA SCS pipeline (`--cyclic --rc`):
+///   1. Fast 2-bit Bidirected `k`-mer path with circular wrap closure + exact `W_sam_RC_cyc`,
+///   2. Exact canonical RC preprocessing (`preprocess_rc`) and `O(L)` `W_sam_RC_cyc`,
+///   3. Doubled-graph `Greedy-RC` + bidirected cyclic 2-opt/Or-Opt local search + `+`-only
+///      `certify_cyclic` candidate,
+///   4. Dual-verified depot-free `2n x 2n` Assignment Problem bound `AP_cyc_RC = ceil(AP / 2)`
+///      (`n <= 400`), extracting exact mirror `n`-cycle solutions directly when integral,
+///   5. Optional exact `i128`-dual-certified Sparse Branch-and-Cut MILP
+///      (`solve_exact_milp_cyclic_rc`, `--exact`, `|E_+| <= 600`, `n <= 200`),
+///   6. Unconditional `verify_all_contained_cyclic_rc` exact wrap-around RC check.
+pub fn certify_cyclic_rc(
+    raw_reads: &[Vec<u8>],
+    run_multicut: bool,
+    use_exact: bool,
+) -> Result<CyclicRcCertResult, String> {
+    let t0 = Instant::now();
+
+    // Stage 0: Fast 2-bit Bidirected k-mer path with cyclic wrap closure.
+    let mut kmer_seed: Option<(Vec<u8>, usize)> = None;
+    if let Some(krc) = crate::kmer_rc::solve_kmer_dbg_rc(raw_reads) {
+        let mut best_k = close_linear_for_cyclic_rc(&krc.superstring, raw_reads);
+        let mut kmer_winner = "kmer_dbg_rc_cyc";
+        if best_k.len() > krc.w_sam_rc_cyc
+            && raw_reads.len() <= 60_000
+            && krc.n_canon.saturating_mul(100) >= krc.n_fwd_unique.saturating_mul(98)
+        {
+            if let Some(udbg) = solve_kmer_dbg(raw_reads) {
+                let ucyc = close_linear_for_cyclic_rc(&udbg.superstring, raw_reads);
+                if ucyc.len() < best_k.len() {
+                    best_k = ucyc;
+                    kmer_winner = "euler_dbg_rc_cyc";
+                }
+            }
+        }
+        if best_k.len() == krc.w_sam_rc_cyc || (krc.n_canon > 400 && !use_exact) {
+            verify_all_contained_cyclic_rc(&best_k, raw_reads)?;
+            if krc.w_sam_rc_cyc > best_k.len() {
+                return Err(format!(
+                    "Invalid circular RC bound: W_sam_RC_cyc ({}) > |W| ({})",
+                    krc.w_sam_rc_cyc,
+                    best_k.len()
+                ));
+            }
+            return Ok(CyclicRcCertResult {
+                superstring: best_k,
+                n_raw: raw_reads.len(),
+                n_req: krc.n_canon,
+                w_sam_rc_cyc: krc.w_sam_rc_cyc,
+                ap_cyc_rc_lb: None,
+                lb: krc.w_sam_rc_cyc,
+                lb_source: "W_sam_RC_cyc",
+                winner: kmer_winner,
+                bnb_nodes: 0,
+                bnb_ms: 0.0,
+                ms: t0.elapsed().as_secs_f64() * 1000.0,
+            });
+        }
+        kmer_seed = Some((best_k, krc.w_sam_rc_cyc));
+    }
+
+    let req = preprocess_rc(raw_reads)?;
+    let n = req.len();
+    if n == 0 {
+        return Ok(CyclicRcCertResult {
+            superstring: Vec::new(),
+            n_raw: raw_reads.len(),
+            n_req: 0,
+            w_sam_rc_cyc: 0,
+            ap_cyc_rc_lb: Some(0),
+            lb: 0,
+            lb_source: "empty",
+            winner: "empty",
+            bnb_nodes: 0,
+            bnb_ms: 0.0,
+            ms: 0.0,
+        });
+    }
+    if n == 1 {
+        let w = cyclic_single_string(&req[0]);
+        let l = w.len();
+        verify_all_contained_cyclic_rc(&w, raw_reads)?;
+        return Ok(CyclicRcCertResult {
+            superstring: w,
+            n_raw: raw_reads.len(),
+            n_req: 1,
+            w_sam_rc_cyc: l,
+            ap_cyc_rc_lb: Some(l),
+            lb: l,
+            lb_source: "exact_single",
+            winner: "single",
+            bnb_nodes: 0,
+            bnb_ms: 0.0,
+            ms: t0.elapsed().as_secs_f64() * 1000.0,
+        });
+    }
+
+    // Stage 1: O(L) W_sam_RC_cyc lower bound.
+    let w_sam_rc_cyc = if let Some((_, w2)) = &kmer_seed {
+        *w2
+    } else {
+        compute_w_sam_rc_cyc(&req)
+    };
+    let mut lb = w_sam_rc_cyc;
+    let mut lb_source: &'static str = "W_sam_RC_cyc";
+
+    // Stage 2: Fast circular RC heuristics.
+    let mut best_w: Vec<u8>;
+    let mut winner: &'static str;
+
+    if let Some((w_init, _)) = kmer_seed {
+        best_w = w_init;
+        winner = "kmer_dbg_rc_cyc";
+        if n <= 600 && best_w.len() > lb {
+            let (all_2n, ov2, adj) = build_doubled_overlaps(&req);
+            let gord = solve_greedy_rc(n, &all_2n, &adj);
+            let ls_ord = if cyclic_rc_order_length(&all_2n, &ov2, &gord) > lb {
+                local_search_cyclic_rc(n, &all_2n, &ov2, &gord, 15)
+            } else {
+                gord
+            };
+            let cand = assemble_cyclic_rc_order(&all_2n, &ls_ord);
+            if cand.len() < best_w.len() {
+                best_w = cand;
+                winner = "greedy_cyc_rc+ls";
+            }
+        }
+    } else if n <= 1500 {
+        let (all_2n, ov2, adj) = build_doubled_overlaps(&req);
+        let gord = solve_greedy_rc(n, &all_2n, &adj);
+        let ls_ord = if cyclic_rc_order_length(&all_2n, &ov2, &gord) > lb && n <= 600 {
+            local_search_cyclic_rc(n, &all_2n, &ov2, &gord, 15)
+        } else {
+            gord
+        };
+        best_w = assemble_cyclic_rc_order(&all_2n, &ls_ord);
+        winner = "greedy_cyc_rc+ls";
+    } else {
+        let sam = build_sam_model(&req);
+        best_w = close_linear_for_cyclic_rc(&sam.solve_euler(&req).superstring, raw_reads);
+        winner = "euler_sam_cyc_plus";
+    }
+
+    // Also try `+`-only cyclic SCS on `req` (often hits exact OPT on strand-disjoint circular genomes).
+    if run_multicut && best_w.len() > lb && n <= 1000 {
+        if let Ok(cc) = certify_cyclic(&req, true, false) {
+            if cc.superstring.len() < best_w.len() {
+                best_w = cc.superstring;
+                winner = "cyclic_plus";
+            }
+        }
+    }
+
+    // Stage 3: Dual-verified depot-free 2n x 2n Assignment Problem bound `AP_cyc_RC = ceil(AP / 2)` (n <= 400).
+    let mut ap_cyc_rc_lb: Option<usize> = None;
+    if best_w.len() > lb && n <= 400 {
+        let m = 2 * n;
+        let (all_2n, ov2, _) = build_doubled_overlaps(&req);
+        let mut cost = vec![vec![INF; m]; m];
+        for u in 0..m {
+            let lu = all_2n[u].len() as i64;
+            for v in 0..m {
+                if (u % n) != (v % n) {
+                    cost[u][v] = lu - (ov2[u * m + v] as i64);
+                }
+            }
+        }
+        let (val, rm, _, u, v) = hungarian_full(&cost).expect("Circular RC AP infeasible");
+        assert!(verify_ap_dual(&cost, &u, &v, val).is_ok());
+        let ap = ((val + 1) / 2) as usize;
+        ap_cyc_rc_lb = Some(ap);
+        if ap > lb {
+            lb = ap;
+            lb_source = "AP_cyc_RC";
+        }
+        // Check if any cycle of `rm` is already a valid n-cycle covering all n canonical pairs!
+        if best_w.len() > lb {
+            for cyc in decompose_cycles(&rm) {
+                if cyc.len() == n {
+                    let mut seen_p = vec![false; n];
+                    let mut ok = true;
+                    for &node in &cyc {
+                        let p = node % n;
+                        if seen_p[p] {
+                            ok = false;
+                            break;
+                        }
+                        seen_p[p] = true;
+                    }
+                    if ok {
+                        let cand = assemble_cyclic_rc_order(&all_2n, &cyc);
+                        if cand.len() < best_w.len() {
+                            best_w = cand;
+                            winner = "ap_exact_cyc_rc";
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Stage 4: Optional exact pure-Rust Sparse Branch-and-Cut MILP (`|E_+| <= 600`, exact i128 dual).
+    let mut bnb_nodes = 0usize;
+    let mut bnb_ms = 0.0;
+    if use_exact && best_w.len() > lb && n <= 200 {
+        if let Some(milp) =
+            crate::milp::solve_exact_milp_cyclic_rc(&req, Some(&best_w), 600, 10_000, 10_000.0)?
+        {
+            bnb_nodes += milp.nodes;
+            bnb_ms += milp.ms;
+            if let Some(sup) = milp.superstring {
+                if sup.len() < best_w.len() {
+                    best_w = sup;
+                    winner = "exact_milp_cyc_rc";
+                }
+            }
+            if milp.final_lb > lb {
+                lb = milp.final_lb;
+                lb_source = if milp.proven_optimal {
+                    "exact_milp_cyc_rc"
+                } else {
+                    "milp_cyc_rc_dual_lb"
+                };
+            }
+        }
+    }
+
+    verify_all_contained_cyclic_rc(&best_w, raw_reads)?;
+    if lb > best_w.len() {
+        return Err(format!(
+            "Invalid circular RC bound: LB ({}) > |W| ({})",
+            lb,
+            best_w.len()
+        ));
+    }
+
+    Ok(CyclicRcCertResult {
+        superstring: best_w,
+        n_raw: raw_reads.len(),
+        n_req: n,
+        w_sam_rc_cyc,
+        ap_cyc_rc_lb,
         lb,
         lb_source,
         winner,

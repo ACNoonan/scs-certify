@@ -23,6 +23,7 @@ pub struct KmerDbgResult {
     pub w_sam: usize,
     pub n_nodes: usize,
     pub n_parts: usize,
+    pub n_unique: usize,
 }
 
 #[inline]
@@ -258,50 +259,27 @@ fn encode_slice<K: KmerKey>(s: &[u8]) -> K {
     x
 }
 
-fn solve_kmer_dbg_typed<K: KmerKey>(req: &[Vec<u8>], k: usize) -> KmerDbgResult {
-    let n = req.len();
-    let km1 = k - 1;
-    let mask_km1 = K::mask_len(km1);
-
-    // Node 0 is reserved for the empty string `""` (length 0).
-    // Nodes 1..=n_dbg are distinct (k-1)-mers of DBG(S).
-    let mut dbg_map: FlatMap<K> = FlatMap::with_capacity(n + 16);
-    let mut node_len: Vec<u8> = Vec::with_capacity(n + 64);
-    let mut node_bits: Vec<K> = Vec::with_capacity(n + 64);
-    let mut indeg: Vec<u32> = Vec::with_capacity(n + 64);
-    let mut outdeg: Vec<u32> = Vec::with_capacity(n + 64);
-
-    // Root node 0: empty word
-    node_len.push(0);
-    node_bits.push(K::zero());
-    indeg.push(0);
-    outdeg.push(0);
-
-    let mut kmer_edges: Vec<(u32, u32, u8)> = Vec::with_capacity(n);
-    for s in req {
-        let u_bits = encode_slice::<K>(&s[..km1]);
-        let last_b = acgt_to_bits(s[km1]).unwrap();
-        let v_bits = u_bits.push_base(last_b).bit_and(mask_km1);
-        let u_id = dbg_map.get_or_insert_with(u_bits, || {
-            let id = node_len.len() as u32;
-            node_len.push(km1 as u8);
-            node_bits.push(u_bits);
-            indeg.push(0);
-            outdeg.push(0);
-            id
-        });
-        let v_id = dbg_map.get_or_insert_with(v_bits, || {
-            let id = node_len.len() as u32;
-            node_len.push(km1 as u8);
-            node_bits.push(v_bits);
-            indeg.push(0);
-            outdeg.push(0);
-            id
-        });
-        outdeg[u_id as usize] += 1;
-        indeg[v_id as usize] += 1;
-        kmer_edges.push((u_id, v_id, s[km1]));
+fn solve_kmer_dbg_from_edges<K: KmerKey>(
+    k: usize,
+    n_unique: usize,
+    dbg_map: FlatMap<K>,
+    mut node_len: Vec<u8>,
+    mut node_bits: Vec<K>,
+    indeg: Vec<u32>,
+    outdeg: Vec<u32>,
+    kmer_edges: Vec<(u32, u32, u8)>,
+) -> KmerDbgResult {
+    if n_unique == 0 {
+        return KmerDbgResult {
+            superstring: Vec::new(),
+            w_sam_1: 0,
+            w_sam: 0,
+            n_nodes: 0,
+            n_parts: 0,
+            n_unique: 0,
+        };
     }
+    let km1 = k - 1;
     let n_dbg = node_len.len() - 1;
 
     // 2. Exact (u, d) recurrence from l = k - 1 down to 1 -> exact W_sam_1, W_sam, and G_c edges.
@@ -343,7 +321,7 @@ fn solve_kmer_dbg_typed<K: KmerKey>(req: &[Vec<u8>], k: usize) -> KmerDbgResult 
         })
     };
 
-    let mut s_l = n;
+    let mut s_l = n_unique;
     let mut w_sam = km1 + s_l;
     let mut deltas: Vec<(K, i64)> = Vec::new();
 
@@ -455,12 +433,13 @@ fn solve_kmer_dbg_typed<K: KmerKey>(req: &[Vec<u8>], k: usize) -> KmerDbgResult 
         by_len[len_cnt[l as usize]] = id as u32;
     }
 
-    // 5. Single-pass iterative Hierholzer over DBG(S) U G_c.
+    // 5. Single-pass iterative Hierholzer over DBG(S) U G_c, keeping root-0 parts separate so
+    //    any disconnected closed cycle C can be spliced onto a matching part prefix/suffix at 0 cost.
     let mut ptr = off[..n_nodes].to_vec();
     let mut stack: Vec<(u32, u8)> = Vec::new();
     let mut circuit: Vec<(u32, u8)> = Vec::new();
-    let mut superstring: Vec<u8> = Vec::with_capacity(w_sam + k);
-    let mut n_parts = 0usize;
+    let mut parts: Vec<Vec<u8>> = Vec::new();
+    let mut closed_cycles: Vec<(Vec<(u32, u8)>, usize)> = Vec::new(); // (circuit[1..], start_node)
 
     for &start_u32 in &by_len {
         let start = start_u32 as usize;
@@ -493,30 +472,146 @@ fn solve_kmer_dbg_typed<K: KmerKey>(req: &[Vec<u8>], k: usize) -> KmerDbgResult 
         circuit.reverse();
 
         if start == 0 {
-            let mut has_chars = false;
+            let mut cur_part: Vec<u8> = Vec::new();
             for &(node, ch) in &circuit[1..] {
                 if ch != 0 {
-                    superstring.push(ch);
-                    has_chars = true;
+                    cur_part.push(ch);
                 }
-                if node == 0 && has_chars {
-                    n_parts += 1;
-                    has_chars = false;
+                if node == 0 && !cur_part.is_empty() {
+                    parts.push(std::mem::take(&mut cur_part));
                 }
             }
-            if has_chars {
-                n_parts += 1;
+            if !cur_part.is_empty() {
+                parts.push(cur_part);
             }
         } else {
-            // Closed cycle starting at shortest vertex `start`: emit prefix `start` + cycle chars.
-            node_bits[start].decode_into(node_len[start] as usize, &mut superstring);
-            for &(_, ch) in &circuit[1..] {
-                if ch != 0 {
-                    superstring.push(ch);
+            closed_cycles.push((circuit[1..].to_vec(), start));
+        }
+    }
+
+    // Zero-cost splicing of any disconnected closed cycles onto matching part prefixes or suffixes:
+    // If closed cycle C visits a node `v` (length `l`) whose string `w` is a prefix or suffix of
+    // some root-0 part P, rotating C to start/end at `v` and splicing its emitted chars onto P
+    // preserves 100% of k-mers in both P and C with ZERO boundary length overhead!
+    if !closed_cycles.is_empty() && !parts.is_empty() {
+        let max_cyc_l = closed_cycles
+            .iter()
+            .flat_map(|(edges, s)| {
+                std::iter::once(node_len[*s] as usize)
+                    .chain(edges.iter().map(|&(nd, _)| node_len[nd as usize] as usize))
+            })
+            .max()
+            .unwrap_or(0)
+            .min(km1);
+
+        // Index (len, 2-bit key) -> part index for part prefixes and part suffixes.
+        let mut pref_idx: HashMap<(u8, K), usize> = HashMap::new();
+        let mut suff_idx: HashMap<(u8, K), usize> = HashMap::new();
+        for (pid, p) in parts.iter().enumerate() {
+            let lim = p.len().min(max_cyc_l);
+            let mut pk = K::zero();
+            for l in 1..=lim {
+                if let Some(b) = acgt_to_bits(p[l - 1]) {
+                    pk = pk.push_base(b);
+                    pref_idx.entry((l as u8, pk)).or_insert(pid);
+                } else {
+                    break;
                 }
             }
+            let plen = p.len();
+            // Encode suffixes cleanly left-to-right for each length 1..=lim.
+            for l in 1..=lim {
+                let mut ok = true;
+                let mut sbits = K::zero();
+                for &ch in &p[plen - l..] {
+                    if let Some(b) = acgt_to_bits(ch) {
+                        sbits = sbits.push_base(b);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    suff_idx.entry((l as u8, sbits)).or_insert(pid);
+                }
+            }
+        }
+
+        let mut remaining_cycles = Vec::new();
+        for (edges, start) in closed_cycles {
+            // Walk edges (v_t, ch_t): edge t enters node edges[t].0 emitting edges[t].1;
+            // the vertex BEFORE edge 0 is `start`, and edges.last().0 == start.
+            let m_e = edges.len();
+            let mut spliced = false;
+            for rot in 0..m_e {
+                let v = if rot == 0 { start } else { edges[rot - 1].0 as usize };
+                let vl = node_len[v];
+                let vb = node_bits[v];
+                if let Some(&pid) = suff_idx.get(&(vl, vb)) {
+                    // Splice rotated cycle chars onto the END of parts[pid] (0 bp overhead!).
+                    for step in 0..m_e {
+                        let ch = edges[(rot + step) % m_e].1;
+                        if ch != 0 {
+                            parts[pid].push(ch);
+                        }
+                    }
+                    spliced = true;
+                    break;
+                }
+                if let Some(&pid) = pref_idx.get(&(vl, vb)) {
+                    // Splice rotated cycle chars onto the START of parts[pid]:
+                    // S = w + cyc_chars ends with w, so S[..|cyc_chars|] + P contains S and P!
+                    let mut w_plus_c = Vec::with_capacity(vl as usize + m_e);
+                    vb.decode_into(vl as usize, &mut w_plus_c);
+                    let mut cyc_len = 0usize;
+                    for step in 0..m_e {
+                        let ch = edges[(rot + step) % m_e].1;
+                        if ch != 0 {
+                            w_plus_c.push(ch);
+                            cyc_len += 1;
+                        }
+                    }
+                    let mut new_part = Vec::with_capacity(cyc_len + parts[pid].len());
+                    new_part.extend_from_slice(&w_plus_c[..cyc_len]);
+                    new_part.extend_from_slice(&parts[pid]);
+                    parts[pid] = new_part;
+                    spliced = true;
+                    break;
+                }
+            }
+            if !spliced {
+                remaining_cycles.push((edges, start));
+            }
+        }
+        closed_cycles = remaining_cycles;
+    }
+
+    let mut superstring: Vec<u8> = Vec::with_capacity(w_sam + k);
+    let mut n_parts = parts.len();
+    if closed_cycles.is_empty() {
+        for p in parts {
+            superstring.extend_from_slice(&p);
+        }
+    } else {
+        // Remaining closed cycles did not match a full prefix/suffix of a root-0 part:
+        // assemble all parts + opened closed cycles and greedily overlap them in O(L) time
+        // so partial overlaps with parts/cycles collapse toward W_sam without building a full SAM.
+        let mut contigs = parts;
+        for (edges, start) in closed_cycles {
+            let mut cyc_s = Vec::with_capacity(node_len[start] as usize + edges.len());
+            node_bits[start].decode_into(node_len[start] as usize, &mut cyc_s);
+            for &(_, ch) in &edges {
+                if ch != 0 {
+                    cyc_s.push(ch);
+                }
+            }
+            contigs.push(cyc_s);
             n_parts += 1;
         }
+        let creq = crate::linear::preprocess_linear(&contigs);
+        let (_, ord) = crate::linear::solve_greedy_linear(&creq);
+        let rot = crate::improve::best_cyclic_rotation(&ord);
+        superstring = crate::improve::merge_order(&rot);
     }
 
     KmerDbgResult {
@@ -525,6 +620,195 @@ fn solve_kmer_dbg_typed<K: KmerKey>(req: &[Vec<u8>], k: usize) -> KmerDbgResult 
         w_sam,
         n_nodes,
         n_parts,
+        n_unique,
+    }
+}
+
+fn solve_kmer_dbg_typed<K: KmerKey>(req: &[Vec<u8>], k: usize) -> KmerDbgResult {
+    let n = req.len();
+    let km1 = k - 1;
+    let mask_km1 = K::mask_len(km1);
+
+    let mut dbg_map: FlatMap<K> = FlatMap::with_capacity(n + 16);
+    let mut node_len: Vec<u8> = Vec::with_capacity(n + 64);
+    let mut node_bits: Vec<K> = Vec::with_capacity(n + 64);
+    let mut indeg: Vec<u32> = Vec::with_capacity(n + 64);
+    let mut outdeg: Vec<u32> = Vec::with_capacity(n + 64);
+
+    node_len.push(0);
+    node_bits.push(K::zero());
+    indeg.push(0);
+    outdeg.push(0);
+
+    let mut kmer_edges: Vec<(u32, u32, u8)> = Vec::with_capacity(n);
+    for s in req {
+        let u_bits = encode_slice::<K>(&s[..km1]);
+        let last_b = acgt_to_bits(s[km1]).unwrap();
+        let v_bits = u_bits.push_base(last_b).bit_and(mask_km1);
+        let u_id = dbg_map.get_or_insert_with(u_bits, || {
+            let id = node_len.len() as u32;
+            node_len.push(km1 as u8);
+            node_bits.push(u_bits);
+            indeg.push(0);
+            outdeg.push(0);
+            id
+        });
+        let v_id = dbg_map.get_or_insert_with(v_bits, || {
+            let id = node_len.len() as u32;
+            node_len.push(km1 as u8);
+            node_bits.push(v_bits);
+            indeg.push(0);
+            outdeg.push(0);
+            id
+        });
+        outdeg[u_id as usize] += 1;
+        indeg[v_id as usize] += 1;
+        kmer_edges.push((u_id, v_id, s[km1]));
+    }
+
+    solve_kmer_dbg_from_edges(k, n, dbg_map, node_len, node_bits, indeg, outdeg, kmer_edges)
+}
+
+fn solve_kmer_dbg_from_seqs_typed<K: KmerKey>(
+    seqs: &[Vec<u8>],
+    k: usize,
+    acgt_only: bool,
+) -> Option<KmerDbgResult> {
+    let km1 = k - 1;
+    let mask_k = K::mask_len(k);
+    let mask_km1 = K::mask_len(km1);
+    let est: usize = seqs
+        .iter()
+        .map(|s| s.len().saturating_sub(km1))
+        .sum::<usize>()
+        .min(4_000_000);
+
+    let mut seen_kmers: FlatMap<K> = FlatMap::with_capacity(est.max(16));
+    let mut dbg_map: FlatMap<K> = FlatMap::with_capacity(est.max(16));
+    let mut node_len: Vec<u8> = Vec::with_capacity(est.min(1_000_000) + 64);
+    let mut node_bits: Vec<K> = Vec::with_capacity(est.min(1_000_000) + 64);
+    let mut indeg: Vec<u32> = Vec::with_capacity(est.min(1_000_000) + 64);
+    let mut outdeg: Vec<u32> = Vec::with_capacity(est.min(1_000_000) + 64);
+
+    node_len.push(0);
+    node_bits.push(K::zero());
+    indeg.push(0);
+    outdeg.push(0);
+
+    let mut kmer_edges: Vec<(u32, u32, u8)> = Vec::with_capacity(est.min(1_000_000));
+    let mut n_unique = 0usize;
+
+    for s in seqs {
+        if s.len() < k {
+            continue;
+        }
+        let mut cur_k = K::zero();
+        let mut run = 0usize;
+        for &raw_b in s {
+            let b_opt = if acgt_only {
+                acgt_to_bits(raw_b.to_ascii_uppercase())
+            } else {
+                match acgt_to_bits(raw_b) {
+                    Some(v) => Some(v),
+                    None => return None,
+                }
+            };
+            if let Some(bits) = b_opt {
+                cur_k = cur_k.push_base(bits).bit_and(mask_k);
+                run += 1;
+                if run >= k {
+                    let mut is_new = false;
+                    let _ = seen_kmers.get_or_insert_with(cur_k, || {
+                        is_new = true;
+                        let id = n_unique as u32;
+                        n_unique += 1;
+                        id
+                    });
+                    if is_new {
+                        let u_bits = cur_k.pop_last();
+                        let v_bits = cur_k.bit_and(mask_km1);
+                        let last_ch = bits_to_acgt(cur_k.last_base());
+                        let u_id = dbg_map.get_or_insert_with(u_bits, || {
+                            let id = node_len.len() as u32;
+                            node_len.push(km1 as u8);
+                            node_bits.push(u_bits);
+                            indeg.push(0);
+                            outdeg.push(0);
+                            id
+                        });
+                        let v_id = dbg_map.get_or_insert_with(v_bits, || {
+                            let id = node_len.len() as u32;
+                            node_len.push(km1 as u8);
+                            node_bits.push(v_bits);
+                            indeg.push(0);
+                            outdeg.push(0);
+                            id
+                        });
+                        outdeg[u_id as usize] += 1;
+                        indeg[v_id as usize] += 1;
+                        kmer_edges.push((u_id, v_id, last_ch));
+                    }
+                }
+            } else {
+                cur_k = K::zero();
+                run = 0;
+            }
+        }
+    }
+
+    let res = solve_kmer_dbg_from_edges(k, n_unique, dbg_map, node_len, node_bits, indeg, outdeg, kmer_edges);
+
+    // Unconditional O(|W|) 2-bit containment verification directly against `seen_kmers`.
+    if n_unique > 0 {
+        let mut hit = vec![false; n_unique];
+        let mut hit_cnt = 0usize;
+        let mut cur_k = K::zero();
+        let mut run = 0usize;
+        for &ch in &res.superstring {
+            if let Some(bits) = acgt_to_bits(ch) {
+                cur_k = cur_k.push_base(bits).bit_and(mask_k);
+                run += 1;
+                if run >= k {
+                    if let Some(id) = seen_kmers.get(cur_k) {
+                        let i = id as usize;
+                        if !hit[i] {
+                            hit[i] = true;
+                            hit_cnt += 1;
+                        }
+                    }
+                }
+            } else {
+                cur_k = K::zero();
+                run = 0;
+            }
+        }
+        assert_eq!(
+            hit_cnt, n_unique,
+            "Streaming 2-bit k-mer DBG output missing {}/{} k-mers",
+            n_unique - hit_cnt,
+            n_unique
+        );
+    }
+
+    Some(res)
+}
+
+/// Directly streams raw FASTA/FASTQ/line sequences into 2-bit `k`-mers (`2 <= k <= 63`),
+/// deduplicating on the fly with zero `Vec<Vec<u8>>` per-`k`-mer allocation or sorting,
+/// computes exact `W_sam` and the Eulerian superstring, and verifies 100% containment.
+/// Returns `None` if `k` is outside `2..=63` or `!acgt_only` encounters a non-ACGT byte.
+pub fn solve_kmer_dbg_from_seqs(
+    seqs: &[Vec<u8>],
+    k: usize,
+    acgt_only: bool,
+) -> Option<KmerDbgResult> {
+    if !(2..=63).contains(&k) {
+        return None;
+    }
+    if k <= 31 {
+        solve_kmer_dbg_from_seqs_typed::<u64>(seqs, k, acgt_only)
+    } else {
+        solve_kmer_dbg_from_seqs_typed::<u128>(seqs, k, acgt_only)
     }
 }
 

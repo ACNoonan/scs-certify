@@ -25,7 +25,9 @@ use crate::kmer::{acgt_to_bits, detect_acgt_kmer_len};
 pub struct KmerRcResult {
     pub superstring: Vec<u8>,
     pub w_sam_rc: usize,
+    pub w_sam_rc_cyc: usize,
     pub n_canon: usize,
+    pub n_fwd_unique: usize,
     pub n_simplitigs: usize,
     pub k: usize,
 }
@@ -317,16 +319,15 @@ fn canonical_key<K: RcKey>(x: K, k: usize) -> K {
     if x <= r { x } else { r }
 }
 
-/// Exact `O(n + B*k)` 2-bit telescoping `W_sam_RC` lower bound on canonical `k`-mers:
-/// Computes exact `S_2(l)` for all `l = 1..=k` on the doubled set `S_2 = {s, rc(s)}`
-/// and returns `max((k - 1) + n_canon, max_{1 <= l <= k} ((l - 1) + ceil(S_2(l) / 2)))`.
-fn compute_w_sam_rc_2bit<K: RcKey>(canon_kmers: &[K], k: usize) -> usize {
+/// Exact `O(n + B*k)` 2-bit telescoping `W_sam_RC` (open) and `W_sam_RC_cyc` (circular) lower
+/// bounds on canonical `k`-mers.
+fn compute_w_sam_rc_2bit<K: RcKey>(canon_kmers: &[K], k: usize) -> (usize, usize) {
     let n_canon = canon_kmers.len();
     if n_canon == 0 {
-        return 0;
+        return (0, 0);
     }
     if n_canon == 1 {
-        return k;
+        return (k, 1);
     }
 
     let mask_km1 = K::mask_len(k - 1);
@@ -354,9 +355,9 @@ fn compute_w_sam_rc_2bit<K: RcKey>(canon_kmers: &[K], k: usize) -> usize {
     if lb_k > best_lb {
         best_lb = lb_k;
     }
+    let mut best_cyc = n_canon.max((s2_k + 1) / 2);
 
     // Collect unbalanced (k - 1)-mers: rho = outdeg, lam = indeg.
-    // u_prev(y) = max(0, outdeg - indeg), d_prev(y) = max(0, indeg - outdeg).
     let mut prev_u: Vec<(K, u32)> = Vec::new();
     let mut prev_d: Vec<(K, u32)> = Vec::new();
     let mut s2_cur = s2_k;
@@ -373,20 +374,20 @@ fn compute_w_sam_rc_2bit<K: RcKey>(canon_kmers: &[K], k: usize) -> usize {
             s2_cur += diff as usize;
         }
     }
-    // Wait: check S_2(k - 1)!
-    // In `src/kmer.rs`: for every (k-1)-mer y, m_0(y) = max(outdeg(y), indeg(y)) = outdeg(y) + max(0, indeg(y) - outdeg(y)).
-    // Summing over all (k-1)-mers y: S_2(k - 1) = sum outdeg(y) + sum max(0, indeg(y) - outdeg(y)) = s2_k + sum d_prev!
-    let lb_km1 = (k - 2) + (s2_cur + 1) / 2;
+    drop(deg_map);
+    let half_km1 = (s2_cur + 1) / 2;
+    let lb_km1 = (k - 2) + half_km1;
     if lb_km1 > best_lb {
         best_lb = lb_km1;
+    }
+    if half_km1 > best_cyc {
+        best_cyc = half_km1;
     }
 
     // Telescope l = k - 2 down to 1 on ONLY the unbalanced strings!
     for l in (1..=(k - 2)).rev() {
         let mask_l = K::mask_len(l);
         let mut bal: FlatMap<K> = FlatMap::with_capacity(prev_u.len() + prev_d.len() + 4);
-        // Pack `(rho: u16, lam: u16)`? Wait: sums can exceed u16 on huge graphs, so use signed i64
-        // via an indexed array!
         let mut keys_l: Vec<K> = Vec::with_capacity(prev_u.len() + prev_d.len());
         let mut rho_l: Vec<u64> = Vec::with_capacity(prev_u.len() + prev_d.len());
         let mut lam_l: Vec<u64> = Vec::with_capacity(prev_u.len() + prev_d.len());
@@ -429,48 +430,214 @@ fn compute_w_sam_rc_2bit<K: RcKey>(canon_kmers: &[K], k: usize) -> usize {
             }
         }
         s2_cur += added as usize;
-        let lb_l = (l - 1) + (s2_cur + 1) / 2;
+        let half_l = (s2_cur + 1) / 2;
+        let lb_l = (l - 1) + half_l;
         if lb_l > best_lb {
             best_lb = lb_l;
         }
+        if half_l > best_cyc {
+            best_cyc = half_l;
+        }
         if prev_u.is_empty() && prev_d.is_empty() {
-            // Remaining levels l-1..1 keep S_2 constant, so `(l-1) + ceil(S_2/2)` only shrinks.
             break;
         }
     }
 
-    best_lb
+    (best_lb, best_cyc)
 }
 
-/// Core 2-bit Bidirected Simplitigs + Bidirectional `BiGreedy` + Exact 2-bit `W_sam_RC`.
-fn solve_kmer_rc_typed<K: RcKey>(req: &[Vec<u8>], k: usize) -> KmerRcResult {
-    let n = req.len();
+#[inline]
+fn max_overlap_2bit<K: RcKey>(suff: K, pref: K, km1: usize) -> u8 {
+    for d in (1..=km1).rev() {
+        let mask_d = K::mask_len(d);
+        if suff.bit_and(mask_d) == pref.shift_right_bases(km1 - d) {
+            return d as u8;
+        }
+    }
+    0
+}
+
+/// Fast `O(M^2)` bidirected local search (single-contig strand flips + bidirected 2-opt segment
+/// reversals + bidirected Or-Opt(1..3)) over the compacted simplitig order (`M <= 1200`).
+fn polish_simplitig_order_rc<K: RcKey>(
+    ord: &mut Vec<usize>,
+    pref_km1: &[K],
+    suff_km1: &[K],
+    km1: usize,
+    max_passes: usize,
+) {
+    let m = ord.len();
+    if m <= 1 {
+        return;
+    }
+    let m2 = pref_km1.len();
+    let mut ov = vec![0u8; m2 * m2];
+    for u in 0..m2 {
+        let su = suff_km1[u];
+        for v in 0..m2 {
+            if (u >> 1) != (v >> 1) {
+                ov[u * m2 + v] = max_overlap_2bit(su, pref_km1[v], km1);
+            }
+        }
+    }
+    let get_ov = |u: usize, v: usize| ov[u * m2 + v] as i32;
+
+    for _pass in 0..max_passes {
+        let mut improved = false;
+
+        // 1. Single-simplitig strand flips (`u -> u ^ 1`).
+        for i in 0..m {
+            let u = ord[i];
+            let fu = u ^ 1;
+            let cur_o = (if i > 0 { get_ov(ord[i - 1], u) } else { 0 })
+                + (if i + 1 < m { get_ov(u, ord[i + 1]) } else { 0 });
+            let new_o = (if i > 0 { get_ov(ord[i - 1], fu) } else { 0 })
+                + (if i + 1 < m { get_ov(fu, ord[i + 1]) } else { 0 });
+            if new_o > cur_o {
+                ord[i] = fu;
+                improved = true;
+            }
+        }
+
+        // 2. Bidirected 2-opt: reverse segment `ord[i..=j]` AND flip every simplitig in it
+        //    (all internal overlaps of the segment are preserved identically!).
+        'two_opt: for i in 0..m {
+            for j in (i + 1)..m {
+                let cur_o = (if i > 0 { get_ov(ord[i - 1], ord[i]) } else { 0 })
+                    + (if j + 1 < m { get_ov(ord[j], ord[j + 1]) } else { 0 });
+                let new_o = (if i > 0 { get_ov(ord[i - 1], ord[j] ^ 1) } else { 0 })
+                    + (if j + 1 < m { get_ov(ord[i] ^ 1, ord[j + 1]) } else { 0 });
+                if new_o > cur_o {
+                    ord[i..=j].reverse();
+                    for x in &mut ord[i..=j] {
+                        *x ^= 1;
+                    }
+                    improved = true;
+                    break 'two_opt;
+                }
+            }
+        }
+
+        // 3. Bidirected Or-Opt(1..3) relocation (forward or reversed+flipped).
+        for blk in 1..=3usize {
+            if blk >= m {
+                break;
+            }
+            let mut i = 0usize;
+            while i + blk <= m {
+                let first = ord[i];
+                let last = ord[i + blk - 1];
+                let rem_gain = (if i > 0 && i + blk < m {
+                    get_ov(ord[i - 1], ord[i + blk])
+                } else {
+                    0
+                }) - (if i > 0 { get_ov(ord[i - 1], first) } else { 0 })
+                    - (if i + blk < m { get_ov(last, ord[i + blk]) } else { 0 });
+
+                let rev_first = last ^ 1;
+                let rev_last = first ^ 1;
+                let rem_len = m - blk;
+                let mut best_gain = 0i32;
+                let mut best_pos = usize::MAX;
+                let mut best_rev = false;
+
+                // Map index in remaining array (with `ord[i..i+blk]` removed) back to `ord`.
+                let rem_at = |idx: usize| -> usize {
+                    if idx < i { ord[idx] } else { ord[idx + blk] }
+                };
+                for pos in 0..=rem_len {
+                    if pos == i {
+                        continue;
+                    }
+                    let cut = if pos > 0 && pos < rem_len {
+                        get_ov(rem_at(pos - 1), rem_at(pos))
+                    } else {
+                        0
+                    };
+                    let add_fwd = (if pos > 0 { get_ov(rem_at(pos - 1), first) } else { 0 })
+                        + (if pos < rem_len { get_ov(last, rem_at(pos)) } else { 0 })
+                        - cut;
+                    if rem_gain + add_fwd > best_gain {
+                        best_gain = rem_gain + add_fwd;
+                        best_pos = pos;
+                        best_rev = false;
+                    }
+                    let add_rev = (if pos > 0 { get_ov(rem_at(pos - 1), rev_first) } else { 0 })
+                        + (if pos < rem_len { get_ov(rev_last, rem_at(pos)) } else { 0 })
+                        - cut;
+                    if rem_gain + add_rev > best_gain {
+                        best_gain = rem_gain + add_rev;
+                        best_pos = pos;
+                        best_rev = true;
+                    }
+                }
+                if best_gain > 0 {
+                    let mut block: Vec<usize> = ord[i..i + blk].to_vec();
+                    if best_rev {
+                        block.reverse();
+                        for x in &mut block {
+                            *x ^= 1;
+                        }
+                    }
+                    let mut next_ord = Vec::with_capacity(m);
+                    for idx in 0..best_pos {
+                        next_ord.push(rem_at(idx));
+                    }
+                    next_ord.extend_from_slice(&block);
+                    for idx in best_pos..rem_len {
+                        next_ord.push(rem_at(idx));
+                    }
+                    *ord = next_ord;
+                    improved = true;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+
+        if !improved {
+            break;
+        }
+    }
+}
+
+/// Core 2-bit Bidirected Simplitigs + Bidirectional `BiGreedy` + `O(M^2)` Bidirected Local Search
+/// + Exact 2-bit `W_sam_RC` on deduplicated canonical 2-bit `k`-mers.
+fn solve_kmer_rc_from_canon<K: RcKey>(
+    kmer_map: FlatMap<K>,
+    canon_kmers: Vec<K>,
+    n_fwd_unique: usize,
+    k: usize,
+) -> KmerRcResult {
+    let n_canon = canon_kmers.len();
+    if n_canon == 0 {
+        return KmerRcResult {
+            superstring: Vec::new(),
+            w_sam_rc: 0,
+            w_sam_rc_cyc: 0,
+            n_canon: 0,
+            n_fwd_unique: 0,
+            n_simplitigs: 0,
+            k,
+        };
+    }
     let mask_k = K::mask_len(k);
     let shift_top = 2 * (k - 1);
 
-    // 1. Deduplicate into canonical 2-bit k-mers in a flat open-addressed map: `canon -> idx`.
-    let mut kmer_map: FlatMap<K> = FlatMap::with_capacity(n);
-    let mut canon_kmers: Vec<K> = Vec::with_capacity(n);
-    for s in req {
-        let km: K = encode_kmer(s);
-        let c = canonical_key(km, k);
-        let (_, is_new) = kmer_map.get_or_insert_with(c, || canon_kmers.len() as u32);
-        if is_new {
-            canon_kmers.push(c);
-        }
-    }
-    let n_canon = canon_kmers.len();
+    // 2. Exact O(n + B*k) 2-bit W_sam_RC and W_sam_RC_cyc lower bounds.
+    let (w_sam_rc, w_sam_rc_cyc) = compute_w_sam_rc_2bit(&canon_kmers, k);
 
-    // 2. Exact O(n + B*k) 2-bit W_sam_RC lower bound.
-    let w_sam_rc = compute_w_sam_rc_2bit(&canon_kmers, k);
+    // 3. Stage A: O(n) Bidirected Simplitigs in deterministic canonical lexicographic order
+    //    (invariant to input FASTA/read ordering).
+    let mut seed_order: Vec<usize> = (0..n_canon).collect();
+    seed_order.sort_unstable_by_key(|&i| canon_kmers[i]);
 
-    // 3. Stage A: O(n) Bidirected Simplitigs (maximal greedy (k-1)-overlap contigs).
     let mut visited = vec![false; n_canon];
     let mut contigs: Vec<Vec<u8>> = Vec::new();
     let mut left_buf: Vec<u8> = Vec::new();
     let mut right_buf: Vec<u8> = Vec::new();
 
-    for start_idx in 0..n_canon {
+    for start_idx in seed_order {
         if visited[start_idx] {
             continue;
         }
@@ -537,18 +704,22 @@ fn solve_kmer_rc_typed<K: RcKey>(req: &[Vec<u8>], k: usize) -> KmerRcResult {
     let n_simplitigs = contigs.len();
     if n_simplitigs == 1 {
         let sup = contigs.pop().unwrap();
-        debug_assert!(verify_kmer_rc_contained_2bit_typed(&sup, &canon_kmers, k));
+        assert!(
+            verify_kmer_rc_contained_with_map(&sup, &kmer_map, n_canon, k),
+            "2-bit Bidirected k-mer RC single-contig output missing input k-mer!"
+        );
         return KmerRcResult {
             superstring: sup,
             w_sam_rc,
+            w_sam_rc_cyc,
             n_canon,
+            n_fwd_unique,
             n_simplitigs: 1,
             k,
         };
     }
 
     // 4. Stage B: O(M * k) Bucketed Bidirectional BiGreedy over overlaps d = k - 1 down to 1.
-    // Oriented contigs: 2*i = forward `contigs[i]`, 2*i + 1 = reverse complement `rc(contigs[i])`.
     let m2 = 2 * n_simplitigs;
     let mut pref_km1: Vec<K> = vec![K::zero(); m2];
     let mut suff_km1: Vec<K> = vec![K::zero(); m2];
@@ -561,14 +732,8 @@ fn solve_kmer_rc_typed<K: RcKey>(req: &[Vec<u8>], k: usize) -> KmerRcResult {
         suff_km1[2 * i + 1] = pf.revcomp(k - 1);
     }
 
-    // Maintain symmetric doubly-linked chains on `0..m2`.
-    // Invariant: every chain `h..t` has mirror chain `(t ^ 1)..(h ^ 1)` with identical contig-pair
-    // set and zero overlap with any other chain. Thus checking `tail_head != head_node &&
-    // tail_head != (head_tail ^ 1)` guarantees pair-disjointness in O(1)!
     let mut next_node = vec![usize::MAX; m2];
     let mut prev_node = vec![usize::MAX; m2];
-    // For any active chain head `h`, `chain_tail[h]` is its tail; for any active tail `t`,
-    // `chain_head[t]` is its head.
     let mut chain_tail: Vec<usize> = (0..m2).collect();
     let mut chain_head: Vec<usize> = (0..m2).collect();
     let mut next_ov = vec![0usize; m2];
@@ -583,7 +748,6 @@ fn solve_kmer_rc_typed<K: RcKey>(req: &[Vec<u8>], k: usize) -> KmerRcResult {
         let mask_d = K::mask_len(d);
         let shift_pref = k - 1 - d;
 
-        // Build compact CSR bucket index: `prefix_d -> active_heads`.
         let mut bucket_map: FlatMap<K> = FlatMap::with_capacity(active_heads.len());
         let mut head_bucket: Vec<u32> = Vec::with_capacity(active_heads.len());
         let mut counts: Vec<u32> = Vec::new();
@@ -609,7 +773,6 @@ fn solve_kmer_rc_typed<K: RcKey>(req: &[Vec<u8>], k: usize) -> KmerRcResult {
             bucket_items[cursor[b]] = h;
             cursor[b] += 1;
         }
-        // Per-bucket scan pointer so each head is popped at most once in O(1) amortized!
         let mut scan_pos = offsets[..nb].to_vec();
 
         let do_merge = |t: usize,
@@ -631,7 +794,7 @@ fn solve_kmer_rc_typed<K: RcKey>(req: &[Vec<u8>], k: usize) -> KmerRcResult {
 
         for &t in &active_tails {
             if next_node[t] != usize::MAX {
-                continue; // already merged via mirror in this pass
+                continue;
             }
             let key = suff_km1[t].bit_and(mask_d);
             let Some(bid) = bucket_map.get(key) else {
@@ -640,9 +803,8 @@ fn solve_kmer_rc_typed<K: RcKey>(req: &[Vec<u8>], k: usize) -> KmerRcResult {
             let b = bid as usize;
             let end = offsets[b + 1];
             let ht = chain_head[t];
-            let mirror_ht = t ^ 1; // head of mirror chain = tail(C) ^ 1!
+            let mirror_ht = t ^ 1;
 
-            // Advance `scan_pos[b]` past already-used heads; look for a legal partner `h`.
             while scan_pos[b] < end && prev_node[bucket_items[scan_pos[b]]] != usize::MAX {
                 scan_pos[b] += 1;
             }
@@ -660,7 +822,6 @@ fn solve_kmer_rc_typed<K: RcKey>(req: &[Vec<u8>], k: usize) -> KmerRcResult {
                 continue;
             }
             let h = chosen;
-            // Merge (t -> h) AND its exact mirror ((h ^ 1) -> (t ^ 1))!
             let mt = h ^ 1;
             let mh = t ^ 1;
             debug_assert_eq!(next_node[mt], usize::MAX);
@@ -687,14 +848,16 @@ fn solve_kmer_rc_typed<K: RcKey>(req: &[Vec<u8>], k: usize) -> KmerRcResult {
             );
         }
 
-        // Compact active heads & tails for next `d`.
         active_heads.retain(|&h| prev_node[h] == usize::MAX);
         active_tails.retain(|&t| next_node[t] == usize::MAX);
     }
 
-    // 5. Assemble one representative chain from each remaining `{C, mirror(C)}` pair.
+    // 5. Extract representative simplitig order, optionally polish with fast O(M^2) bidirected
+    //    local search (flip + 2-opt + Or-Opt) when M <= 1200 and a gap remains, then assemble.
     let mut used_pair = vec![false; n_simplitigs];
-    let mut superstring = Vec::with_capacity(w_sam_rc + 64);
+    let mut order: Vec<usize> = Vec::with_capacity(n_simplitigs);
+    let mut total_ct_len = 0usize;
+    let mut total_ov = 0usize;
 
     for &h in &active_heads {
         if used_pair[h >> 1] {
@@ -704,57 +867,72 @@ fn solve_kmer_rc_typed<K: RcKey>(req: &[Vec<u8>], k: usize) -> KmerRcResult {
         let mut prev_ov = 0usize;
         while cur != usize::MAX {
             used_pair[cur >> 1] = true;
-            let base_ct = &contigs[cur >> 1];
-            if (cur & 1) == 0 {
-                superstring.extend_from_slice(&base_ct[prev_ov..]);
-            } else {
-                // Reverse complement of `base_ct`, skipping its first `prev_ov` bases.
-                let skip_end = base_ct.len() - prev_ov;
-                for &b in base_ct[..skip_end].iter().rev() {
-                    superstring.push(match b {
-                        b'A' => b'T',
-                        b'C' => b'G',
-                        b'G' => b'C',
-                        _ => b'A',
-                    });
-                }
-            }
+            order.push(cur);
+            total_ct_len += contigs[cur >> 1].len();
+            total_ov += prev_ov;
             prev_ov = next_ov[cur];
             cur = next_node[cur];
         }
     }
 
-    // Unconditional O(|W|) 2-bit verification that every canonical k-mer is present!
+    let est_len = total_ct_len - total_ov;
+    if est_len > w_sam_rc && n_simplitigs <= 250 {
+        polish_simplitig_order_rc(&mut order, &pref_km1, &suff_km1, k - 1, 12);
+    }
+
+    let mut superstring = Vec::with_capacity(est_len + 64);
+    for (idx, &cur) in order.iter().enumerate() {
+        let prev_ov = if idx == 0 {
+            0
+        } else {
+            max_overlap_2bit(suff_km1[order[idx - 1]], pref_km1[cur], k - 1) as usize
+        };
+        let base_ct = &contigs[cur >> 1];
+        if (cur & 1) == 0 {
+            superstring.extend_from_slice(&base_ct[prev_ov..]);
+        } else {
+            let skip_end = base_ct.len() - prev_ov;
+            for &b in base_ct[..skip_end].iter().rev() {
+                superstring.push(match b {
+                    b'A' => b'T',
+                    b'C' => b'G',
+                    b'G' => b'C',
+                    _ => b'A',
+                });
+            }
+        }
+    }
+
+    // Unconditional O(|W|) 2-bit verification reusing `kmer_map` (zero extra hash-table build!).
     assert!(
-        verify_kmer_rc_contained_2bit_typed(&superstring, &canon_kmers, k),
+        verify_kmer_rc_contained_with_map(&superstring, &kmer_map, n_canon, k),
         "2-bit Bidirected k-mer RC output missing input k-mer!"
     );
 
     KmerRcResult {
         superstring,
         w_sam_rc,
+        w_sam_rc_cyc,
         n_canon,
+        n_fwd_unique,
         n_simplitigs,
         k,
     }
 }
 
-fn verify_kmer_rc_contained_2bit_typed<K: RcKey>(
+fn verify_kmer_rc_contained_with_map<K: RcKey>(
     superstring: &[u8],
-    canon_kmers: &[K],
+    map: &FlatMap<K>,
+    n_canon: usize,
     k: usize,
 ) -> bool {
-    if canon_kmers.is_empty() {
+    if n_canon == 0 {
         return true;
     }
     if superstring.len() < k {
         return false;
     }
-    let mut map: FlatMap<K> = FlatMap::with_capacity(canon_kmers.len());
-    for (idx, &c) in canon_kmers.iter().enumerate() {
-        let _ = map.get_or_insert_with(c, || idx as u32);
-    }
-    let mut seen = vec![false; canon_kmers.len()];
+    let mut seen = vec![false; n_canon];
     let mut seen_cnt = 0usize;
     let mask_k = K::mask_len(k);
     let shift_top = 2 * (k - 1);
@@ -774,7 +952,7 @@ fn verify_kmer_rc_contained_2bit_typed<K: RcKey>(
                     if !seen[i] {
                         seen[i] = true;
                         seen_cnt += 1;
-                        if seen_cnt == canon_kmers.len() {
+                        if seen_cnt == n_canon {
                             return true;
                         }
                     }
@@ -786,7 +964,89 @@ fn verify_kmer_rc_contained_2bit_typed<K: RcKey>(
             valid_run = 0;
         }
     }
-    seen_cnt == canon_kmers.len()
+    seen_cnt == n_canon
+}
+
+fn solve_kmer_rc_typed<K: RcKey>(req: &[Vec<u8>], k: usize) -> KmerRcResult {
+    let n = req.len();
+    let mut kmer_map: FlatMap<K> = FlatMap::with_capacity(n);
+    let mut canon_kmers: Vec<K> = Vec::with_capacity(n);
+    let mut strand_seen: Vec<u8> = Vec::with_capacity(n);
+    let mut n_fwd_unique = 0usize;
+
+    for s in req {
+        let km: K = encode_kmer(s);
+        let rc = km.revcomp(k);
+        let (c, bit) = if km <= rc { (km, 1u8) } else { (rc, 2u8) };
+        let (id, is_new) = kmer_map.get_or_insert_with(c, || canon_kmers.len() as u32);
+        if is_new {
+            canon_kmers.push(c);
+            strand_seen.push(bit);
+            n_fwd_unique += 1;
+        } else if (strand_seen[id as usize] & bit) == 0 {
+            strand_seen[id as usize] |= bit;
+            n_fwd_unique += 1;
+        }
+    }
+    solve_kmer_rc_from_canon(kmer_map, canon_kmers, n_fwd_unique, k)
+}
+
+fn solve_kmer_rc_from_seqs_typed<K: RcKey>(
+    seqs: &[Vec<u8>],
+    k: usize,
+    acgt_only: bool,
+) -> Option<KmerRcResult> {
+    let mask_k = K::mask_len(k);
+    let shift_top = 2 * (k - 1);
+    let est: usize = seqs
+        .iter()
+        .map(|s| s.len().saturating_sub(k - 1))
+        .sum::<usize>()
+        .min(4_000_000);
+
+    let mut kmer_map: FlatMap<K> = FlatMap::with_capacity(est.max(16));
+    let mut canon_kmers: Vec<K> = Vec::with_capacity(est.min(1_000_000));
+    let mut strand_seen: Vec<u8> = Vec::with_capacity(est.min(1_000_000));
+    let mut n_fwd_unique = 0usize;
+
+    for s in seqs {
+        if s.len() < k {
+            continue;
+        }
+        let mut fwd = K::zero();
+        let mut rc = K::zero();
+        let mut run = 0usize;
+        for &raw_b in s {
+            let up = raw_b.to_ascii_uppercase();
+            let b_opt = acgt_to_bits(up);
+            if !acgt_only && b_opt.is_none() {
+                return None;
+            }
+            if let Some(b) = b_opt {
+                fwd = fwd.push_right(b, mask_k);
+                rc = rc.push_left(3 ^ b, shift_top);
+                run += 1;
+                if run >= k {
+                    let (c, bit) = if fwd <= rc { (fwd, 1u8) } else { (rc, 2u8) };
+                    let (id, is_new) = kmer_map.get_or_insert_with(c, || canon_kmers.len() as u32);
+                    if is_new {
+                        canon_kmers.push(c);
+                        strand_seen.push(bit);
+                        n_fwd_unique += 1;
+                    } else if (strand_seen[id as usize] & bit) == 0 {
+                        strand_seen[id as usize] |= bit;
+                        n_fwd_unique += 1;
+                    }
+                }
+            } else {
+                fwd = K::zero();
+                rc = K::zero();
+                run = 0;
+            }
+        }
+    }
+
+    Some(solve_kmer_rc_from_canon(kmer_map, canon_kmers, n_fwd_unique, k))
 }
 
 /// Fast `O(n * k)` 2-bit Bidirected De Bruijn + Bidirectional `BiGreedy` + exact `W_sam_RC`
@@ -801,6 +1061,46 @@ pub fn solve_kmer_dbg_rc(req: &[Vec<u8>]) -> Option<KmerRcResult> {
         Some(solve_kmer_rc_typed::<u64>(req, k))
     } else {
         Some(solve_kmer_rc_typed::<u128>(req, k))
+    }
+}
+
+/// Directly streams raw FASTA/FASTQ/line sequences into canonical 2-bit `k`-mers (`2 <= k <= 63`),
+/// skipping all `Vec<Vec<u8>>` allocations and sorting, then runs degree-aware Bidirected
+/// Simplitigs + Bidirectional `BiGreedy` + exact 2-bit `W_sam_RC`.
+pub fn solve_kmer_dbg_rc_from_seqs(
+    seqs: &[Vec<u8>],
+    k: usize,
+    acgt_only: bool,
+) -> Option<KmerRcResult> {
+    if !(2..=63).contains(&k) {
+        return None;
+    }
+    if k <= 31 {
+        solve_kmer_rc_from_seqs_typed::<u64>(seqs, k, acgt_only)
+    } else {
+        solve_kmer_rc_from_seqs_typed::<u128>(seqs, k, acgt_only)
+    }
+}
+
+/// Format an FMSI/kmercamel-compatible case-masked superstring (`UPPERCASE` = start of a true
+/// input `k`-mer, `lowercase` = masked/false-positive position, trailing `k - 1` bases lowercase)
+/// by streaming target `k`-mers directly from raw FASTA/FASTQ sequences with zero per-`k`-mer
+/// heap allocation.
+pub fn format_masked_superstring_from_seqs(
+    superstring: &[u8],
+    seqs: &[Vec<u8>],
+    k: usize,
+    acgt_only: bool,
+    is_rc: bool,
+    mode: MaskMode,
+) -> Result<(Vec<u8>, usize), String> {
+    if !(2..=63).contains(&k) {
+        return Err("--out-masked supports 2 <= k <= 63".to_string());
+    }
+    if k <= 31 {
+        format_masked_from_seqs_typed::<u64>(superstring, seqs, k, acgt_only, is_rc, mode)
+    } else {
+        format_masked_from_seqs_typed::<u128>(superstring, seqs, k, acgt_only, is_rc, mode)
     }
 }
 
@@ -828,6 +1128,64 @@ pub fn format_masked_superstring(
     }
 }
 
+fn format_masked_from_seqs_typed<K: RcKey>(
+    superstring: &[u8],
+    seqs: &[Vec<u8>],
+    k: usize,
+    acgt_only: bool,
+    is_rc: bool,
+    mode: MaskMode,
+) -> Result<(Vec<u8>, usize), String> {
+    if superstring.len() < k {
+        return Err("Superstring shorter than k".to_string());
+    }
+    let est: usize = seqs
+        .iter()
+        .map(|s| s.len().saturating_sub(k - 1))
+        .sum::<usize>()
+        .min(4_000_000);
+    let mut map: FlatMap<K> = FlatMap::with_capacity(est.max(16));
+    let mut n_target = 0usize;
+    let mask_k = K::mask_len(k);
+    let shift_top = 2 * (k - 1);
+
+    for s in seqs {
+        if s.len() < k {
+            continue;
+        }
+        let mut fwd = K::zero();
+        let mut rc = K::zero();
+        let mut run = 0usize;
+        for &raw_b in s {
+            let b_opt = if acgt_only || is_rc {
+                acgt_to_bits(raw_b.to_ascii_uppercase())
+            } else {
+                acgt_to_bits(raw_b)
+            };
+            if !acgt_only && b_opt.is_none() {
+                return Err(format!("Non-ACGT byte '{}' in sequence for --out-masked", raw_b as char));
+            }
+            if let Some(b) = b_opt {
+                fwd = fwd.push_right(b, mask_k);
+                rc = rc.push_left(3 ^ b, shift_top);
+                run += 1;
+                if run >= k {
+                    let key = if is_rc && rc < fwd { rc } else { fwd };
+                    let (_, is_new) = map.get_or_insert_with(key, || n_target as u32);
+                    if is_new {
+                        n_target += 1;
+                    }
+                }
+            } else {
+                fwd = K::zero();
+                rc = K::zero();
+                run = 0;
+            }
+        }
+    }
+    format_masked_with_map(superstring, &map, n_target, k, is_rc, mode)
+}
+
 fn format_masked_typed<K: RcKey>(
     superstring: &[u8],
     raw_kmers: &[Vec<u8>],
@@ -848,7 +1206,20 @@ fn format_masked_typed<K: RcKey>(
             n_target += 1;
         }
     }
+    format_masked_with_map(superstring, &map, n_target, k, is_rc, mode)
+}
 
+fn format_masked_with_map<K: RcKey>(
+    superstring: &[u8],
+    map: &FlatMap<K>,
+    n_target: usize,
+    k: usize,
+    is_rc: bool,
+    mode: MaskMode,
+) -> Result<(Vec<u8>, usize), String> {
+    if n_target == 0 {
+        return Ok((superstring.to_ascii_lowercase(), 0));
+    }
     let mut emitted = vec![false; n_target];
     let mut emitted_unique = 0usize;
     let mut ones_count = 0usize;

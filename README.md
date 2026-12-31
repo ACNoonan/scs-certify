@@ -19,10 +19,19 @@ an exact branch-and-bound mode, and a linear-time containment verifier:
   with zero floating-point trust (every pruning bound and Farkas infeasibility proof is verified in
   exact `i128` integer arithmetic via Neumaier–Shcherbina dual certification), plus exact `i64`
   Held-Karp Lagrangian ATSP Branch-and-Bound fallback for dense graphs.
-- **Biological variants (`--cyclic` and `--rc`):** circular genome/plasmid SCS (`W_sam_1`,
-  `CC_cyc`, `HK_dual_cyc`, closed 2-bit De Bruijn Euler tour, exact wrap verifier) and
-  double-stranded DNA reverse-complement SCS (`W_sam_RC`, `AP_RC`, depot-free `2n x 2n`
-  `HK_dual_RC`, strand-disjoint component collapse, exact `W + '#' + rc(W)` verifier).
+- **Biological variants (`--cyclic`, `--rc`, and `--cyclic --rc`):** circular genome/plasmid
+  SCS (`W_sam_1`, `CC_cyc`, `HK_dual_cyc`, closed 2-bit De Bruijn Euler tour, exact wrap
+  verifier), double-stranded DNA reverse-complement SCS (`W_sam_RC`, `AP_RC`, depot-free
+  `2n x 2n` `HK_dual_RC`, strand-disjoint component collapse, exact `W + '#' + rc(W)` verifier),
+  and combined circular double-stranded DNA SCS (`--cyclic --rc`: `W_sam_RC_cyc`, `AP_cyc_RC`,
+  exact `i128`-certified Circular DNA-RC Sparse MILP, exact wrap-around RC verifier).
+- **Streaming 2-bit `k`-mer ingestion & FMSI masks (`--kmers <k>`, `--out-masked`):** streams
+  FASTA/FASTQ bases directly into 2-bit `u64`/`u128` De Bruijn and bidirected simplitig tables
+  with zero per-`k`-mer heap allocation, emitting verified `min-one` / `max-one` case-masked FASTA
+  (zero GLPK dependency).
+- **Substring complexity (`--delta`):** exact `O(L)` SAM spectrum `|V_m|`, `delta_sup = max_m |V_m|`,
+  exact reduced rational Kempa–Prezza `delta_KP = max_m (|V_m| / m)`, and `LB_V` for both the
+  input set and the certified superstring.
 - **Heuristics:** 2-approximation + trim + `O(n)` cyclic rotation + Or-Opt/Or-Opt+,
   `O(L)` Aho-Corasick Greedy, and `M_0` Multi-Cut cycle opening.
 - **Verification:** `O(L + |T|)` Aho-Corasick check that every output contains every input
@@ -39,7 +48,7 @@ scs-certify --self-test
 From a local clone:
 
 ```bash
-cargo test                                         # 28 tests (invariants, witnesses, unit, doc-test)
+cargo test                                         # 31 tests (invariants, witnesses, unit, doc-test)
 cargo run --release --bin scs-certify -- --self-test
 ./reproduce.sh                                     # rebuilds all *_RESULTS.txt files
 ```
@@ -87,8 +96,14 @@ cargo run --release --bin scs-certify -- --cyclic --fasta --kmers 31 --acgt plas
 # Double-stranded DNA SCS with reverse complements (exact Sparse MILP optional via --exact)
 cargo run --release --bin scs-certify -- --rc --exact reads.fa --json
 
-# FMSI-compatible canonical k-mer masked superstring (min-one or max-one mask, zero GLPK)
+# Combined circular + double-stranded DNA SCS (bacterial/plasmid genomes, exact MILP via --exact)
+cargo run --release --bin scs-certify -- --cyclic --rc --exact reads.fa --json
+
+# FMSI-compatible canonical k-mer masked superstring (streaming 2-bit, min-one or max-one, zero GLPK)
 cargo run --release --bin scs-certify -- --rc --fasta --kmers 31 --acgt genome.fa --out-masked masked.fa --mask-mode min
+
+# Exact O(L) SAM substring-complexity spectrum (delta_sup and exact rational Kempa-Prezza delta_KP)
+cargo run --release --bin scs-certify -- --delta --json input.txt
 ```
 
 (`reads.fa`, `genome.fa`, `plasmid.fa`, and `input.txt` above are example paths to your own UTF-8 input files.)
@@ -96,12 +111,12 @@ Without `--json`, `scs-certify` writes the superstring to stdout (or to `<file>`
 `-o` / `--out <file>`, `--out-fasta <file>`, or `--out-masked <file>`) and the certificate summary to stderr.
 File inputs automatically detect `.fa`/`.fna`/`.fasta` as FASTA and `.fq`/`.fastq` as
 FASTQ unless overridden; stdin defaults to line-delimited strings.
-Flags: `--compact`, `--cyclic`, `--rc`, `--exact` (pure-Rust exact Sparse MILP for `|E_+| <= 600`
-plus Held-Karp BnB fallback for `n_req <= 400`, or `n_req <= 200` for `--rc`),
+Flags: `--compact`, `--cyclic`, `--rc` (combinable as `--cyclic --rc` for circular double-stranded
+DNA), `--exact` (pure-Rust exact Sparse MILP for `|E_+| <= 600` plus Held-Karp BnB fallback for
+`n_req <= 400`, or `n_req <= 200` for `--rc`), `--delta`,
 `--fasta`, `--fastq` (standard 4-line FASTQ; pipe gzipped files with `gunzip -c reads.fq.gz | scs-certify --fastq`),
 `--kmers <k>`, `--acgt`, `--json`, `-o` / `--out <file>`, `--out-fasta <file>`,
 `--out-masked <file>`, `--mask-mode min|max`, `--no-greedy`, `--no-multicut`, `--self-test`, `--help`.
-(`--cyclic` and `--rc` are mutually exclusive.)
 `scs-certify` checks containment of every raw input string before printing a result and
 reports exact rational ratio (`len / lb`) and gap (`(len - lb) / lb`) in `u128` arithmetic.
 
@@ -111,15 +126,15 @@ reports exact rational ratio (`len / lb`) and gap (`(len - lb) / lb`) in `u128` 
 |---|---|---|
 | 2-approximation (`<= 2W`) | `src/solver.rs` | Full-trie implementation of the paper's algorithm |
 | `W_max`, `W_comp` | `src/counts.rs` | Per-length and per-component forced-count lower bounds ([docs/theory.md](docs/theory.md)) |
-| `W_sam`, `O(L)` `W_max`, `euler_sam` | `src/sam.rs` | `O(L)` Generalized Suffix Automaton bounds (`W_sam` and exact period-rule `W_max`, flat `Small4` table + CSR Euler + `std::thread::scope`) with `O(L)` 2-cut cycle splicing |
-| 2-bit De Bruijn `k`-mer fast path | `src/kmer.rs` | Exact `O(n + B*k)` 2-bit (`u64`/`u128`) `DBG(S) U G_c` Euler solver, exact `W_sam`, and rolling 2-bit containment check for ACGT `k`-mers (`2 <= k <= 64`) |
-| 2-bit Bidirected `k`-mer RC & FMSI mask | `src/kmer_rc.rs` | `O(n * k)` 2-bit Bidirected simplitigs + bucketed `BiGreedy`, exact 2-bit `W_sam_RC`, rolling 2-bit RC verifier, and FMSI-compatible `min-one`/`max-one` case-masked FASTA (`--out-masked`) for canonical ACGT `k`-mers (`2 <= k <= 63`) |
+| `W_sam`, `O(L)` `W_max`, `euler_sam`, `--delta` | `src/sam.rs` | `O(L)` Generalized Suffix Automaton bounds (`W_sam`, `W_sam_RC`, `W_sam_RC_cyc`, exact period-rule `W_max`), `O(L)` 2-cut cycle splicing, and exact `O(L)` substring-complexity spectrum (`delta_sup`, exact rational Kempa–Prezza `delta_KP`) |
+| Streaming 2-bit De Bruijn `k`-mer fast path | `src/kmer.rs` | Direct streaming 2-bit (`u64`/`u128`) FASTA/FASTQ ingestion, exact `O(n + B*k)` `DBG(S) U G_c` Euler solver with zero-cost closed-cycle splicing, exact `W_sam`, and rolling 2-bit containment check (`2 <= k <= 64`) |
+| Streaming 2-bit Bidirected `k`-mer RC & FMSI mask | `src/kmer_rc.rs` | Direct streaming 2-bit Bidirected simplitigs + bucketed `BiGreedy` + bidirected local search (`M <= 250`), exact 2-bit `W_sam_RC` / `W_sam_RC_cyc`, rolling 2-bit RC verifier, and streaming FMSI `min-one`/`max-one` case-masked FASTA (`--out-masked`, `2 <= k <= 63`) |
 | `LB_Rauzy` & `O(N + nnz)` APSP | `src/rauzy.rs` | Exact `O(N alpha(n))` Component-Rauzy bound via SA-IS + LCP + DSU |
 | `O(L)` preprocess, Greedy, verify | `src/linear.rs` | Aho-Corasick substring removal, linear Greedy, and `O(L + \|T\|)` verifier |
 | `M_0` Multi-Cut & `AP_open` | `src/multicut.rs` | Iterated 2-cut cycle patching + `T_pair`/`T_3chain` opening + dual-verified `AP_open` |
-| Exact Sparse Branch-and-Cut MILP | `src/milp.rs` | Pure-Rust bounded-variable Dual Simplex + Dijkstra fractional cycle separation + exact `i128` Neumaier–Shcherbina dual & Farkas verification for Open, Cyclic, and DNA-RC (`--exact`) |
+| Exact Sparse Branch-and-Cut MILP | `src/milp.rs` | Pure-Rust bounded-variable Dual Simplex + Dijkstra fractional cycle separation + exact `i128` Neumaier–Shcherbina dual & Farkas verification for Open, Cyclic, DNA-RC, and Circular DNA-RC (`--exact`) |
 | Held-Karp Lagrangian BnB | `src/bnb.rs` | Pure-Rust exact `i64` Held-Karp subtour dual + reduced-cost fixing + Carpaneto–Toth BnB fallback |
-| Cyclic SCS & DNA SCS-RC | `src/variants.rs` | Circular genome (`--cyclic`) and double-stranded DNA reverse-complement (`--rc`) bounds, heuristics, exact solvers, and linear-time verifiers |
+| Cyclic, DNA-RC & Circular DNA-RC | `src/variants.rs` | Circular genome (`--cyclic`), double-stranded DNA (`--rc`), and combined circular double-stranded DNA (`--cyclic --rc`) bounds, heuristics, exact solvers, and linear-time verifiers |
 | Trim, cyclic cut, Or-Opt, Or-Opt+ | `src/improve.rs` | Monotone post-processing (preserves the factor-2 bound) |
 | Held-Karp exact DP (`n <= 18`) | `src/exact.rs` | Independent exact reference for small-instance verification |
 
@@ -409,9 +424,31 @@ every output masked FASTA independently decoded with `0` FN and `0` FP):
 | `HTT_25pct` | UNIDIR | `3,359` | `13,455 / 13,452` (`0.022%`, `17.0 ms`) | **`13,455 / 13,455` (`0.000%` OPT, `47.1 ms`)** |
 | `SARS2_100pct` | BIDIR | `29,871` | `29,901 / 29,900` (`0.003%`, `21.1 ms`) | **`29,901 / 29,901` (`0.000%` OPT, `61.2 ms`)** |
 | `SARS2_10pct` | UNIDIR | `2,987` | `28,296 / 28,295` (`0.004%`, `25.1 ms`) | **`28,295 / 28,295` (`0.000%` OPT, `-1 bp`, `21.1 ms`)** |
-| `Scer_chrI_100pct` | BIDIR | `221,918` | `225,247 / 225,192` (`0.024%`, `87.2 ms`) | `225,251 / 225,192` (`0.026%`, `535 ms` hot) |
-| `Scer_chrI_25pct` | BIDIR | `56,410` | `224,082 / 224,061` (`0.009%`, `1,259 ms`) | **`224,082 / 224,061` (`0.009%`, `337–976 ms`)** |
-| `Scer_chrI_25pct` | UNIDIR | `56,748` | `227,483 / 227,456` (`0.012%`, `358 ms`) | **`227,456 / 227,456` (`0.000%` OPT, `-27 bp`)** |
+| `Scer_chrI_100pct` | BIDIR | `221,918` | `225,247 / 225,192` (`0.024%`, `83.6 ms`) | `225,251` sorted / `225,273` stream (`0.026%–0.036%`, `235–421 ms`) |
+| `Scer_chrI_100pct` | UNIDIR | `226,993` | `228,008 / 227,910` (`0.043%`, `53.9–66.7 ms`) | **`227,910 / 227,910` (`0.000%` OPT, `-98 bp`, `48.1 ms` solver / `0.07 s` wall / `26 MB` RSS)** |
+| `Scer_chrI_25pct` | BIDIR | `56,410` | `224,082 / 224,061` (`0.009%`, `258–608 ms`) | **`224,082 / 224,061` (`0.009%`, `532–721 ms`)** |
+| `Scer_chrI_25pct` | UNIDIR | `56,748` | `227,483 / 227,456` (`0.012%`, `238–362 ms`) | **`227,456 / 227,456` (`0.000%` OPT, `-27 bp`)** |
+
+### 10. Streaming 2-bit ingestion, Circular DNA-RC (`--cyclic --rc`), and `--delta` (`v0.6.0`)
+
+- **Direct streaming 2-bit FASTA/FASTQ ingestion (`--kmers <k>`):** Eliminates per-`k`-mer
+  `Vec<Vec<u8>>` heap allocation, sorting, and Aho-Corasick preprocessing on `2 <= k <= 63`.
+  On `Scer_chrI` (`226,993` 31-mers, UNIDIR with `--out-masked`), solver time drops from
+  `719 ms` (`v0.5.0`) to **`48.1 ms`** (`0.07 s` wall-clock, `26 MB` peak RSS), matching
+  `kmercamel`'s `0.05 s` wall-clock while certifying `0.000%` OPT and `-98 bp` shorter length.
+- **Combined Circular + Double-Stranded DNA (`--cyclic --rc`):**
+  - Real circular bacteriophage `phiX174` (`NC_001422.1`, `5,386` 50/50 +/- circular 31-mers):
+    certifies **`5,386 / 5,386` (`0.000%` OPT)** in **`4.8 ms`** solver time (`14.1 ms` wall) via
+    `W_sam_RC_cyc` and KMP circular border closure.
+  - Adversarial compact staggered Circular DNA-RC benchmarks (`m = 4, N = 38, k = 54`, SAT & UNSAT)
+    vs HiGHS (`scipy.optimize.milp` on the same sparse formulation):
+    - `N38_SAT_0000`: **`1,395 / 1,395` (`0.000%`, `1` node, `17.6 ms`)** vs HiGHS `592.1 ms` (**`33.6x` faster**).
+    - `N38_UNSAT_1000`: **`1,404 / 1,404` (`0.000%`, `17` nodes, `18.6 ms`)** vs HiGHS `667.1 ms` (**`35.8x` faster**).
+    - `N38_UNSAT_1100`: **`1,404 / 1,404` (`0.000%`, `11` nodes, `23.9 ms`)** vs HiGHS `255.7 ms` (**`10.7x` faster**).
+    - `N38_UNSAT_1110`: **`1,404 / 1,404` (`0.000%`, `17` nodes, `27.7 ms`)** vs HiGHS `716.5 ms` (**`25.9x` faster**).
+- **Exact `O(L)` SAM substring complexity (`--delta`):** Reports `delta_sup = max_m |V_m|`, exact
+  reduced rational Kempa–Prezza `delta_KP = max_m (|V_m| / m)`, total distinct substrings `|V|`,
+  and `LB_V = max_m (|V_m| + m - 1)` for both input strings and the certified output superstring.
 
 ## Limits
 
@@ -439,9 +476,9 @@ every output masked FASTA independently decoded with `0` FN and `0` FP):
   bounded by node/time limits; large dense or high-integrality-gap instances can still exhaust
   the budget without closing the gap.
 - **Error-free exact SCS only.** This tool solves exact, error-free Open SCS, Cyclic SCS
-  (`--cyclic`), and double-stranded DNA SCS-RC (`--rc`, ACGT alphabet). It is not a noisy
-  long-read genome assembler and does not handle sequencing errors or combined circular+RC
-  (`--cyclic --rc`) mode.
+  (`--cyclic`), double-stranded DNA SCS-RC (`--rc`), and circular double-stranded DNA SCS
+  (`--cyclic --rc`, ACGT alphabet). It is not a noisy long-read genome assembler and does not
+  handle sequencing errors.
 
 ## Layout
 

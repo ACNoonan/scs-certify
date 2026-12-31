@@ -27,6 +27,33 @@ pub struct SamBounds {
     pub w_sam: usize,
 }
 
+/// Exact `O(L)` substring-complexity spectrum computed directly from a Generalized Suffix Automaton.
+/// Matches `scs_delta.py` (`delta_sup = max_m |V_m|`, `lb_from_v = max_m (|V_m| + m - 1)`) and also
+/// provides the exact Kempa–Prezza repetitiveness measure `delta_kp = max_m (|V_m| / m)` as a
+/// reduced rational `delta_kp_num / delta_kp_den`.
+#[derive(Debug, Clone)]
+pub struct SubstringComplexity {
+    pub max_len: usize,
+    pub total_distinct: usize,
+    pub delta_sup: usize,
+    pub delta_sup_m: usize,
+    pub delta_kp_num: u128,
+    pub delta_kp_den: u128,
+    pub delta_kp_m: usize,
+    pub lb_from_v: usize,
+    /// `v_counts[m] = |V_m|` for `1 <= m <= max_len` (`v_counts[0] = 0`).
+    pub v_counts: Vec<usize>,
+}
+
+fn gcd_u128_sam(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a
+}
+
 #[derive(Clone, Copy)]
 struct SamMeta {
     len: u32,
@@ -786,6 +813,120 @@ impl SamModel {
             }
         }
         best
+    }
+
+    /// Computes the exact circular double-stranded lower bound
+    /// `W_sam_RC_cyc = max_{1 <= l <= max_len, S_2(l) > 0} ceil(S_2(l) / 2)`
+    /// when `self` was built on `preprocess_linear(S U rc(S))`.
+    /// Sound for Circular DNA-RC because every circular string `W` of length `L` has exactly `2*L`
+    /// starting positions across `(W^infty, rc(W)^infty)` at every substring length `l >= 1`,
+    /// with zero open-end boundary loss.
+    pub fn w_sam_rc_cyc_half(&self) -> usize {
+        let n_st = self.meta.len();
+        if n_st <= 1 {
+            return 0;
+        }
+        let max_len = self.meta.iter().map(|s| s.len as usize).max().unwrap_or(0);
+        if max_len == 0 {
+            return 0;
+        }
+        let mut diff = vec![0i128; max_len + 2];
+        for v in 1..n_st {
+            let lo = (self.meta[self.meta[v].link as usize].len + 1) as usize;
+            let hi = self.meta[v].len as usize;
+            let mv = self.m_sam[v] as i128;
+            if mv > 0 {
+                diff[lo] += mv;
+                diff[hi + 1] -= mv;
+            }
+        }
+        let mut cur = 0i128;
+        let mut best = 0usize;
+        for l in 1..=max_len {
+            cur += diff[l];
+            if cur > 0 {
+                let half_ceil = ((cur as usize) + 1) / 2;
+                if half_ceil > best {
+                    best = half_ceil;
+                }
+            }
+        }
+        best
+    }
+
+    /// Computes the exact substring-complexity spectrum `|V_m|` (`1 <= m <= max_len`),
+    /// `delta_sup = max_m |V_m|`, exact reduced rational Kempa–Prezza `delta_kp = max_m (|V_m| / m)`,
+    /// and `lb_from_v = max_m (|V_m| + m - 1)` in `O(n_states + max_len)` time.
+    pub fn substring_complexity_spectrum(&self) -> SubstringComplexity {
+        let n_st = self.meta.len();
+        if n_st <= 1 {
+            return SubstringComplexity {
+                max_len: 0,
+                total_distinct: 0,
+                delta_sup: 0,
+                delta_sup_m: 0,
+                delta_kp_num: 0,
+                delta_kp_den: 1,
+                delta_kp_m: 0,
+                lb_from_v: 0,
+                v_counts: vec![0],
+            };
+        }
+        let max_len = self.meta.iter().map(|s| s.len as usize).max().unwrap_or(0);
+        let mut diff = vec![0i64; max_len + 2];
+        for v in 1..n_st {
+            let lo = (self.meta[self.meta[v].link as usize].len + 1) as usize;
+            let hi = self.meta[v].len as usize;
+            if lo <= hi && lo <= max_len {
+                diff[lo] += 1;
+                diff[hi.min(max_len) + 1] -= 1;
+            }
+        }
+        let mut v_counts = vec![0usize; max_len + 1];
+        let mut cur = 0i64;
+        let mut total_distinct = 0usize;
+        let mut delta_sup = 0usize;
+        let mut delta_sup_m = 0usize;
+        let mut kp_num = 0u128;
+        let mut kp_den = 1u128;
+        let mut kp_m = 0usize;
+        let mut lb_from_v = 0usize;
+
+        for m in 1..=max_len {
+            cur += diff[m];
+            let vm = cur.max(0) as usize;
+            v_counts[m] = vm;
+            total_distinct += vm;
+            if vm > delta_sup {
+                delta_sup = vm;
+                delta_sup_m = m;
+            }
+            if (vm as u128) * kp_den > kp_num * (m as u128) {
+                kp_num = vm as u128;
+                kp_den = m as u128;
+                kp_m = m;
+            }
+            let cand_lb = vm + m - 1;
+            if cand_lb > lb_from_v {
+                lb_from_v = cand_lb;
+            }
+        }
+        if kp_num > 0 {
+            let g = gcd_u128_sam(kp_num, kp_den);
+            kp_num /= g;
+            kp_den /= g;
+        }
+        SubstringComplexity {
+            max_len,
+            total_distinct,
+            delta_sup,
+            delta_sup_m,
+            delta_kp_num: kp_num,
+            delta_kp_den: kp_den,
+            delta_kp_m: kp_m,
+            lb_from_v,
+            v_counts,
+        }
     }
 
     /// Applies the exact OpenAI Section 2 period rule in place on the already-built

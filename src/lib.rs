@@ -14,9 +14,10 @@
 //! * `M_0` Multi-Cut cycle opening and dual-verified `AP_open` lower bound ([`multicut`]);
 //! * pure-Rust exact `i128`-dual-certified Sparse Branch-and-Cut MILP ([`milp`]) and exact
 //!   integer Held-Karp Lagrangian ATSP Branch-and-Bound ([`bnb`]);
-//! * certified Cyclic SCS (`--cyclic`), double-stranded DNA SCS-RC (`--rc`), 2-bit bidirected
-//!   canonical `k`-mer compaction, and FMSI-compatible masked superstring formatting
-//!   ([`variants`], [`kmer_rc`]);
+//! * certified Cyclic SCS (`--cyclic`), double-stranded DNA SCS-RC (`--rc`), combined circular
+//!   double-stranded DNA SCS (`--cyclic --rc`), streaming 2-bit `k`-mer ingestion, FMSI-compatible
+//!   masked superstrings (`--out-masked`), and exact `O(L)` SAM substring complexity (`--delta`)
+//!   ([`variants`], [`kmer`], [`kmer_rc`], [`sam`]);
 //! * order-extraction trim, `O(n)` cyclic rotation, Or-Opt and Or-Opt+, which only ever shorten
 //!   the output, so the factor-2 guarantee is kept ([`improve`]);
 //! * the classical Greedy algorithm and the Greedy counterexample family of

@@ -29,14 +29,15 @@ use scs2approx::greedy::{solve_greedy, solve_greedy_fast};
 use scs2approx::improve::{
     best_cyclic_rotation, improve_or_opt, improve_or_opt_preprocessed, merge_order, trim_superstring,
 };
-use scs2approx::kmer::solve_kmer_dbg;
+use scs2approx::kmer::{detect_acgt_kmer_len, solve_kmer_dbg, solve_kmer_dbg_from_seqs};
 use scs2approx::linear::{preprocess_linear, solve_greedy_linear, verify_all_contained_linear};
 use scs2approx::multicut::solve_m0_multicut_preprocessed;
 use scs2approx::rauzy::compute_lb_rauzy;
-use scs2approx::sam::build_sam_model;
+use scs2approx::sam::{build_sam_model, SubstringComplexity};
 use scs2approx::solver::solve_scs_2approx;
 use scs2approx::variants::{
-    certify_cyclic, certify_rc, verify_all_contained_cyclic, verify_all_contained_rc,
+    certify_cyclic, certify_cyclic_rc, certify_rc, verify_all_contained_cyclic,
+    verify_all_contained_cyclic_rc, verify_all_contained_rc,
 };
 
 const FULL_TRIE_BUDGET: u128 = 2_500_000;
@@ -240,6 +241,52 @@ fn certify_reads(
     use_exact: bool,
 ) -> Result<CertResult, String> {
     let t0 = Instant::now();
+
+    // Pre-stage 0: If raw_reads is already an equal-length ACGT k-mer set (2 <= k <= 63)
+    // and greedy/compact fast path is allowed, run 2-bit streaming De Bruijn + exact W_sam
+    // BEFORE building an O(L) Aho-Corasick trie in `preprocess_linear` (equal-length k-mers
+    // are already substring-free, so deduplication + Euler + 2-bit containment runs in O(n)).
+    if run_greedy {
+        if let Some(k) = detect_acgt_kmer_len(raw_reads) {
+            if k <= 63 {
+                if let Some(dbg) = solve_kmer_dbg_from_seqs(raw_reads, k, false) {
+                    if dbg.superstring.len() == dbg.w_sam {
+                        if dbg.w_sam_1 > dbg.w_sam || dbg.w_sam > dbg.superstring.len() {
+                            return Err("Invalid 2-bit k-mer DBG bound".to_string());
+                        }
+                        return Ok(CertResult {
+                            superstring: dbg.superstring,
+                            mode: "kmer_dbg_fast_path",
+                            winner: "euler_dbg",
+                            lb_source: "W_sam",
+                            n_raw: raw_reads.len(),
+                            n_req: dbg.n_unique,
+                            v_or_sam_size: dbg.n_nodes,
+                            w: dbg.w_sam_1,
+                            w_max: None,
+                            w_comp: None,
+                            w_sam: Some(dbg.w_sam),
+                            lb_rauzy: 0,
+                            ap_open_lb: 0,
+                            lb: dbg.w_sam,
+                            len_2a: None,
+                            len_groo: None,
+                            len_m0_multi: None,
+                            bnb_nodes: 0,
+                            bnb_ms: 0.0,
+                            ms: t0.elapsed().as_secs_f64() * 1000.0,
+                            req: if dbg.n_unique <= 5_000 {
+                                preprocess_linear(raw_reads)
+                            } else {
+                                Vec::new()
+                            },
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     let req = preprocess_linear(raw_reads);
     if req.is_empty() {
         return Ok(CertResult {
@@ -271,6 +318,7 @@ fn certify_reads(
         .iter()
         .map(|s| (s.len() as u128) * (s.len() as u128 + 1) / 2)
         .sum();
+    let is_acgt_kmer_set = detect_acgt_kmer_len(&req).is_some();
     let allow_full_trie = !force_compact && est_sub <= FULL_TRIE_BUDGET && req.len() <= 3500;
 
     let mut mode: &'static str;
@@ -449,7 +497,12 @@ fn certify_reads(
     let mut ap_open_lb = 0usize;
     let mut len_m0_multi = None;
     if run_multicut && best_s.len() > lb && req.len() <= 1000 {
-        let mc = solve_m0_multicut_preprocessed(&req, 25, Some(best_s.len()));
+        let mc_passes = if is_acgt_kmer_set && req.len() > 200 && best_s.len() - lb <= 8 {
+            5
+        } else {
+            25
+        };
+        let mc = solve_m0_multicut_preprocessed(&req, mc_passes, Some(best_s.len()));
         ap_open_lb = mc.ap_open_lb;
         if ap_open_lb > lb {
             lb = ap_open_lb;
@@ -511,8 +564,11 @@ fn certify_reads(
     }
 
     // Stage 6b: Escalate to full-trie exact 2-approx + W_max + W_comp ONLY if a gap still remains
-    // and the instance fits within the full-trie budget.
-    if best_s.len() > lb && allow_full_trie && len_2a.is_none() {
+    // and the instance fits within the full-trie budget. Skip full-trie escalation on medium/large
+    // ACGT k-mer sets (n_req > 200) where `euler_dbg` + `O(L)` SAM period rule (`W_max`) +
+    // `LB_Rauzy` + `M0-MultiCut` + `AP_open` already ran (avoids O(L^2) trie overhead chasing tiny gaps).
+    let skip_kmer_full_trie = is_acgt_kmer_set && req.len() > 200;
+    if best_s.len() > lb && allow_full_trie && len_2a.is_none() && !skip_kmer_full_trie {
         let res = solve_scs_2approx(&req);
         mode = "full_2approx_escalated";
         v_or_sam_size = res.v_size;
@@ -691,6 +747,32 @@ fn self_test() {
     assert_eq!(cr.lb, 12);
     assert!(verify_all_contained_rc(&cr.superstring[..cr.superstring.len() - 1], &rc_reads).is_err());
 
+    // Combined Circular + DNA-RC (--cyclic --rc) self-test + negative control:
+    // ["AAAACCCC", "TTTTGGGG"] -> rc("TTTTGGGG") = "CCCCAAAA", cyclic wrap = "AAAACCCC" (OPT=8 < 12 open RC!)
+    let crc_reads: Vec<Vec<u8>> = ["AAAACCCC", "TTTTGGGG"]
+        .iter()
+        .map(|s| s.as_bytes().to_vec())
+        .collect();
+    let c_crc = certify_cyclic_rc(&crc_reads, true, true).expect("cyclic_rc self-test failed");
+    assert_eq!(c_crc.superstring.len(), 8);
+    assert_eq!(c_crc.lb, 8);
+    assert!(verify_all_contained_cyclic_rc(&c_crc.superstring[..c_crc.superstring.len() - 1], &crc_reads).is_err());
+
+    // Exact SAM substring-complexity (--delta) self-test:
+    // ["GATTACA", "TACAGA", "AGATT", "CAGATT"] has max |V_m| = 7 and LB_V = 11 == OPT.
+    let delta_s = build_sam_model(&req).substring_complexity_spectrum();
+    assert_eq!(delta_s.delta_sup, 7);
+    assert_eq!(delta_s.lb_from_v, opt);
+
+    // Streaming 2-bit k-mer ingestion self-test:
+    let s_dbg = solve_kmer_dbg_from_seqs(&fa_seqs, 4, true).expect("streaming k-mer DBG failed");
+    assert_eq!(s_dbg.n_unique, 3);
+    assert_eq!(s_dbg.superstring.len(), 6);
+    assert_eq!(s_dbg.w_sam, 6);
+    let s_rc = scs2approx::kmer_rc::solve_kmer_dbg_rc_from_seqs(&fa_seqs, 4, true)
+        .expect("streaming k-mer RC failed");
+    assert_eq!(s_rc.superstring.len(), s_rc.w_sam_rc);
+
     // Negative controls
     // Masked superstring (FMSI/kmercamel format) self-test + negative control.
     let rc_kmers: Vec<Vec<u8>> = ["ACGTA", "CGTAC", "TGCAA"]
@@ -718,8 +800,8 @@ fn self_test() {
     assert!(verify_exact(&c.superstring, &reads, c.w, c.lb + 1, c.len_2a).is_err());
     assert!(verify_exact(&c.superstring[..c.superstring.len() - 1], &reads, c.w, c.lb, c.len_2a).is_err());
     eprintln!(
-        "[scs-certify SELF-TEST PASS] full OPT={}, compact SAM LB={}, DualStair LB_Rauzy={} (> W_max={}), U5(20) compact={}, exact BnB trap=27 ({} nodes, {:.2}ms), Cyclic=8, DNA-RC=12, Masked-RC={}/{}, FASTQ/k-mer OK, negative controls rejected.",
-        opt, c_sam.lb, c_dual.lb_rauzy, dual_w_max, c_u5.superstring.len(), c_exact.bnb_nodes, c_exact.bnb_ms, krc.superstring.len(), krc.w_sam_rc
+        "[scs-certify SELF-TEST PASS] full OPT={}, compact SAM LB={}, DualStair LB_Rauzy={} (> W_max={}), U5(20) compact={}, exact BnB trap=27 ({} nodes, {:.2}ms), Cyclic=8, DNA-RC=12, Cyclic-RC=8, delta_sup={}, Masked-RC={}/{}, streaming 2-bit OK, negative controls rejected.",
+        opt, c_sam.lb, c_dual.lb_rauzy, dual_w_max, c_u5.superstring.len(), c_exact.bnb_nodes, c_exact.bnb_ms, delta_s.delta_sup, krc.superstring.len(), krc.w_sam_rc
     );
 }
 
@@ -734,6 +816,62 @@ fn detect_format_from_path(path: &str) -> InputFormat {
     }
 }
 
+fn format_delta_json(inp: &SubstringComplexity, out: &SubstringComplexity) -> String {
+    let kp_in = (inp.delta_kp_num as f64) / (inp.delta_kp_den as f64);
+    let kp_out = (out.delta_kp_num as f64) / (out.delta_kp_den as f64);
+    format!(
+        ",\"delta\":{{\"delta_sup\":{},\"delta_sup_m\":{},\"delta_kp\":{:.6},\"delta_kp_exact\":\"{}/{}\",\"delta_kp_m\":{},\"total_distinct_substrings\":{},\"lb_from_v\":{},\"out_delta_sup\":{},\"out_delta_sup_m\":{},\"out_delta_kp\":{:.6},\"out_delta_kp_exact\":\"{}/{}\",\"out_delta_kp_m\":{}}}",
+        inp.delta_sup,
+        inp.delta_sup_m,
+        kp_in,
+        inp.delta_kp_num,
+        inp.delta_kp_den,
+        inp.delta_kp_m,
+        inp.total_distinct,
+        inp.lb_from_v,
+        out.delta_sup,
+        out.delta_sup_m,
+        kp_out,
+        out.delta_kp_num,
+        out.delta_kp_den,
+        out.delta_kp_m
+    )
+}
+
+fn print_delta_stderr(inp: &SubstringComplexity, out: &SubstringComplexity) {
+    let kp_in = (inp.delta_kp_num as f64) / (inp.delta_kp_den as f64);
+    let kp_out = (out.delta_kp_num as f64) / (out.delta_kp_den as f64);
+    eprintln!(
+        "delta:        input delta_sup={} (at m={}), delta_KP={}/{} ({:.4} at m={}), |V|={}, LB_V={}; output delta_sup(W)={}, delta_KP(W)={}/{} ({:.4})",
+        inp.delta_sup,
+        inp.delta_sup_m,
+        inp.delta_kp_num,
+        inp.delta_kp_den,
+        kp_in,
+        inp.delta_kp_m,
+        inp.total_distinct,
+        inp.lb_from_v,
+        out.delta_sup,
+        out.delta_kp_num,
+        out.delta_kp_den,
+        kp_out
+    );
+}
+
+fn compute_delta_pair(
+    reads: &[Vec<u8>],
+    superstring: &[u8],
+) -> (SubstringComplexity, SubstringComplexity) {
+    let req_d = preprocess_linear(reads);
+    let inp = build_sam_model(&req_d).substring_complexity_spectrum();
+    let out = if superstring.is_empty() {
+        build_sam_model(&[]).substring_complexity_spectrum()
+    } else {
+        build_sam_model(&[superstring.to_vec()]).substring_complexity_spectrum()
+    };
+    (inp, out)
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut fmt_override: Option<InputFormat> = None;
@@ -744,6 +882,7 @@ fn main() {
     let mut use_exact = false;
     let mut use_cyclic = false;
     let mut use_rc = false;
+    let mut use_delta = false;
     let mut kmer_k: Option<usize> = None;
     let mut acgt_only = false;
     let mut input_path: Option<String> = None;
@@ -786,6 +925,7 @@ fn main() {
             "--exact" => use_exact = true,
             "--cyclic" => use_cyclic = true,
             "--rc" => use_rc = true,
+            "--delta" => use_delta = true,
             "-o" | "--out" => {
                 idx += 1;
                 if idx >= args.len() {
@@ -826,7 +966,7 @@ fn main() {
                 };
             }
             "-h" | "--help" => {
-                eprintln!("Usage: scs-certify [--cyclic|--rc] [--exact] [--compact] [--fasta|--fastq] [--kmers <k>] [--acgt] [--json] [--out <file>] [--out-fasta <file>] [--out-masked <file>] [--mask-mode min|max] [--no-greedy] [--no-multicut] [--self-test] [file]");
+                eprintln!("Usage: scs-certify [--cyclic] [--rc] [--exact] [--compact] [--delta] [--fasta|--fastq] [--kmers <k>] [--acgt] [--json] [--out <file>] [--out-fasta <file>] [--out-masked <file>] [--mask-mode min|max] [--no-greedy] [--no-multicut] [--self-test] [file]");
                 return;
             }
             _ if a.starts_with('-') => {
@@ -855,6 +995,228 @@ fn main() {
         None => InputFormat::Lines,
     });
     let parsed = parse_input(&raw, fmt);
+
+    // Direct streaming 2-bit k-mer ingestion fast path (`--kmers k`, `2 <= k <= 63`):
+    // avoids allocating `Vec<Vec<u8>>` per k-mer, sorting, and Aho-Corasick preprocessing.
+    if let Some(k) = kmer_k {
+        if (2..=63).contains(&k) && run_greedy && !use_cyclic {
+            let t_stream = Instant::now();
+            if use_rc {
+                if let Some(mut krc) =
+                    scs2approx::kmer_rc::solve_kmer_dbg_rc_from_seqs(&parsed, k, acgt_only)
+                {
+                    let mut kmer_winner = "kmer_dbg_rc";
+                    if krc.superstring.len() > krc.w_sam_rc
+                        && krc.n_fwd_unique <= 60_000
+                        && krc.n_canon.saturating_mul(100) >= krc.n_fwd_unique.saturating_mul(98)
+                    {
+                        if let Some(udbg) = solve_kmer_dbg_from_seqs(&parsed, k, acgt_only) {
+                            if udbg.superstring.len() < krc.superstring.len() {
+                                krc.superstring = udbg.superstring;
+                                kmer_winner = "euler_dbg_rc";
+                            }
+                        }
+                    }
+                    if krc.superstring.len() == krc.w_sam_rc || (krc.n_canon > 400 && !use_exact) {
+                        assert!(krc.w_sam_rc <= krc.superstring.len());
+                        let ms = t_stream.elapsed().as_secs_f64() * 1000.0;
+                        let len = krc.superstring.len() as u128;
+                        let lb = krc.w_sam_rc as u128;
+                        let (r_num, r_den, g_num, g_den, gap_pct) = if lb == 0 {
+                            (1u128, 1u128, 0u128, 1u128, 0.0)
+                        } else {
+                            let g1 = gcd_u128(len, lb);
+                            let diff = len - lb;
+                            let g2 = gcd_u128(diff, lb);
+                            (len / g1, lb / g1, diff / g2, lb / g2, 100.0 * (diff as f64) / (lb as f64))
+                        };
+                        if let Some(ref p) = out_path {
+                            fs::write(p, &krc.superstring).unwrap_or_else(|e| {
+                                eprintln!("Failed to write {}: {}", p, e);
+                                process::exit(1);
+                            });
+                        }
+                        if let Some(ref p) = out_fasta_path {
+                            let hdr = format!(
+                                "scs-certify variant=dna_rc length={} lb={} lb_source=W_sam_RC gap={:.4}%",
+                                krc.superstring.len(), krc.w_sam_rc, gap_pct
+                            );
+                            fs::write(p, format_fasta(&hdr, &krc.superstring)).unwrap_or_else(|e| {
+                                eprintln!("Failed to write {}: {}", p, e);
+                                process::exit(1);
+                            });
+                        }
+                        if let Some(ref p) = out_masked_path {
+                            let (masked, ones) =
+                                scs2approx::kmer_rc::format_masked_superstring_from_seqs(
+                                    &krc.superstring,
+                                    &parsed,
+                                    k,
+                                    acgt_only,
+                                    true,
+                                    mask_mode,
+                                )
+                                .unwrap_or_else(|e| {
+                                    eprintln!("Failed to format masked superstring: {}", e);
+                                    process::exit(1);
+                                });
+                            let mtag = match mask_mode {
+                                scs2approx::kmer_rc::MaskMode::MinOnes => "min-one",
+                                scs2approx::kmer_rc::MaskMode::MaxOnes => "max-one",
+                            };
+                            let hdr = format!(
+                                "scs-certify variant=dna_rc mask={} ones={} length={} lb={} lb_source=W_sam_RC gap={:.4}%",
+                                mtag, ones, krc.superstring.len(), krc.w_sam_rc, gap_pct
+                            );
+                            let mut body = format!(">{}\n", hdr).into_bytes();
+                            body.extend_from_slice(&masked);
+                            body.push(b'\n');
+                            fs::write(p, body).unwrap_or_else(|e| {
+                                eprintln!("Failed to write {}: {}", p, e);
+                                process::exit(1);
+                            });
+                        }
+                        let delta_pair = if use_delta {
+                            let km_tmp = extract_kmers(&parsed, k, acgt_only);
+                            Some(compute_delta_pair(&km_tmp, &krc.superstring))
+                        } else {
+                            None
+                        };
+                        let delta_json = delta_pair
+                            .as_ref()
+                            .map(|(di, do_)| format_delta_json(di, do_))
+                            .unwrap_or_default();
+                        if is_json {
+                            println!(
+                                "{{\"variant\":\"dna_rc\",\"n_raw\":{},\"n_req\":{},\"w_sam_rc\":{},\"ap_rc_lb\":null,\"lb\":{},\"lb_source\":\"W_sam_RC\",\"length\":{},\"winner\":\"{}\",\"bnb_nodes\":0,\"bnb_ms\":0.000,\"certified_optimal\":{},\"exact_ratio\":\"{}/{}\",\"exact_gap\":\"{}/{}\",\"gap_pct\":{:.6},\"ms\":{:.3},\"superstring\":{}{}}}",
+                                krc.n_fwd_unique, krc.n_canon, krc.w_sam_rc, krc.w_sam_rc,
+                                krc.superstring.len(), kmer_winner,
+                                krc.superstring.len() == krc.w_sam_rc, r_num, r_den, g_num, g_den,
+                                gap_pct, ms, json_escape(&krc.superstring), delta_json
+                            );
+                        } else {
+                            if out_path.is_none() && out_fasta_path.is_none() && out_masked_path.is_none() {
+                                println!("{}", String::from_utf8_lossy(&krc.superstring));
+                            }
+                            let status = if krc.superstring.len() == krc.w_sam_rc {
+                                "CERTIFIED OPTIMAL (0% gap)".to_string()
+                            } else {
+                                format!("CERTIFIED <= {:.4}% above OPT (exact gap {}/{}, ratio {}/{})", gap_pct, g_num, g_den, r_num, r_den)
+                            };
+                            eprintln!("status:       {} [variant=dna_rc, streaming_2bit]", status);
+                            eprintln!("length:       {} (winner: {})", krc.superstring.len(), kmer_winner);
+                            eprintln!("lower_bound:  {} via W_sam_RC (W_sam_RC={}, AP_RC=n/a)", krc.w_sam_rc, krc.w_sam_rc);
+                            eprintln!("instance:     n_raw={}, n_req={}, time={:.2} ms", krc.n_fwd_unique, krc.n_canon, ms);
+                            if let Some((ref di, ref do_)) = delta_pair {
+                                print_delta_stderr(di, do_);
+                            }
+                            eprintln!("verified:     all {} canonical {}-mers contained on forward or RC strand (2-bit rolling check); exact integer bounds hold.", krc.n_canon, k);
+                        }
+                        return;
+                    }
+                }
+            } else if let Some(dbg) = solve_kmer_dbg_from_seqs(&parsed, k, acgt_only) {
+                if dbg.superstring.len() == dbg.w_sam || (dbg.n_unique > 1500 && !use_exact) {
+                    assert!(dbg.w_sam_1 <= dbg.w_sam && dbg.w_sam <= dbg.superstring.len());
+                    let ms = t_stream.elapsed().as_secs_f64() * 1000.0;
+                    let len = dbg.superstring.len() as u128;
+                    let lb = dbg.w_sam as u128;
+                    let (r_num, r_den, g_num, g_den, gap_pct) = if lb == 0 {
+                        (1u128, 1u128, 0u128, 1u128, 0.0)
+                    } else {
+                        let g1 = gcd_u128(len, lb);
+                        let diff = len - lb;
+                        let g2 = gcd_u128(diff, lb);
+                        (len / g1, lb / g1, diff / g2, lb / g2, 100.0 * (diff as f64) / (lb as f64))
+                    };
+                    if let Some(ref p) = out_path {
+                        fs::write(p, &dbg.superstring).unwrap_or_else(|e| {
+                            eprintln!("Failed to write {}: {}", p, e);
+                            process::exit(1);
+                        });
+                    }
+                    if let Some(ref p) = out_fasta_path {
+                        let hdr = format!(
+                            "scs-certify length={} lb={} lb_source=W_sam gap={:.4}%",
+                            dbg.superstring.len(), dbg.w_sam, gap_pct
+                        );
+                        fs::write(p, format_fasta(&hdr, &dbg.superstring)).unwrap_or_else(|e| {
+                            eprintln!("Failed to write {}: {}", p, e);
+                            process::exit(1);
+                        });
+                    }
+                    if let Some(ref p) = out_masked_path {
+                        let (masked, ones) =
+                            scs2approx::kmer_rc::format_masked_superstring_from_seqs(
+                                &dbg.superstring,
+                                &parsed,
+                                k,
+                                acgt_only,
+                                false,
+                                mask_mode,
+                            )
+                            .unwrap_or_else(|e| {
+                                eprintln!("Failed to format masked superstring: {}", e);
+                                process::exit(1);
+                            });
+                        let mtag = match mask_mode {
+                            scs2approx::kmer_rc::MaskMode::MinOnes => "min-one",
+                            scs2approx::kmer_rc::MaskMode::MaxOnes => "max-one",
+                        };
+                        let hdr = format!(
+                            "scs-certify variant=unidir mask={} ones={} length={} lb={} lb_source=W_sam gap={:.4}%",
+                            mtag, ones, dbg.superstring.len(), dbg.w_sam, gap_pct
+                        );
+                        let mut body = format!(">{}\n", hdr).into_bytes();
+                        body.extend_from_slice(&masked);
+                        body.push(b'\n');
+                        fs::write(p, body).unwrap_or_else(|e| {
+                            eprintln!("Failed to write {}: {}", p, e);
+                            process::exit(1);
+                        });
+                    }
+                    let delta_pair = if use_delta {
+                        let km_tmp = extract_kmers(&parsed, k, acgt_only);
+                        Some(compute_delta_pair(&km_tmp, &dbg.superstring))
+                    } else {
+                        None
+                    };
+                    let delta_json = delta_pair
+                        .as_ref()
+                        .map(|(di, do_)| format_delta_json(di, do_))
+                        .unwrap_or_default();
+                    if is_json {
+                        println!(
+                            "{{\"mode\":\"kmer_dbg_stream\",\"n_raw\":{},\"n_req\":{},\"v_size\":{},\"w\":{},\"w_max\":null,\"w_comp\":null,\"w_sam\":{},\"lb_rauzy\":0,\"ap_open_lb\":0,\"lb\":{},\"lb_source\":\"W_sam\",\"length\":{},\"len_2a\":null,\"len_groo\":null,\"len_m0_multi\":null,\"winner\":\"euler_dbg\",\"bnb_nodes\":0,\"bnb_ms\":0.000,\"certified_optimal\":{},\"exact_ratio\":\"{}/{}\",\"exact_gap\":\"{}/{}\",\"gap_pct\":{:.6},\"ms\":{:.3},\"superstring\":{},\"req\":[]{}}}",
+                            dbg.n_unique, dbg.n_unique, dbg.n_nodes, dbg.w_sam_1, dbg.w_sam,
+                            dbg.w_sam, dbg.superstring.len(), dbg.superstring.len() == dbg.w_sam,
+                            r_num, r_den, g_num, g_den, gap_pct, ms,
+                            json_escape(&dbg.superstring), delta_json
+                        );
+                    } else {
+                        if out_path.is_none() && out_fasta_path.is_none() && out_masked_path.is_none() {
+                            println!("{}", String::from_utf8_lossy(&dbg.superstring));
+                        }
+                        let status = if dbg.superstring.len() == dbg.w_sam {
+                            "CERTIFIED OPTIMAL (0% gap)".to_string()
+                        } else {
+                            format!("CERTIFIED <= {:.4}% above OPT (exact gap {}/{}, ratio {}/{})", gap_pct, g_num, g_den, r_num, r_den)
+                        };
+                        eprintln!("status:       {} [mode=kmer_dbg_stream]", status);
+                        eprintln!("length:       {} (winner: euler_dbg, 2a=skipped, gr+oo=skipped, m0_mc=skipped)", dbg.superstring.len());
+                        eprintln!("lower_bound:  {} via W_sam (W={}, W_max=n/a, W_comp=n/a, W_sam={}, LB_Rauzy=0, AP_open=0)", dbg.w_sam, dbg.w_sam_1, dbg.w_sam);
+                        eprintln!("instance:     n_raw={}, n_req={}, states={}, time={:.2} ms", dbg.n_unique, dbg.n_unique, dbg.n_nodes, ms);
+                        if let Some((ref di, ref do_)) = delta_pair {
+                            print_delta_stderr(di, do_);
+                        }
+                        eprintln!("verified:     all {} unique {}-mers contained (2-bit rolling check); exact integer bounds hold.", dbg.n_unique, k);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
     let reads = match kmer_k {
         Some(k) => extract_kmers(&parsed, k, acgt_only),
         None if acgt_only => parsed
@@ -864,9 +1226,84 @@ fn main() {
             .collect(),
         None => parsed,
     };
+
     if use_cyclic && use_rc {
-        eprintln!("--cyclic and --rc cannot be combined yet; choose one variant at a time");
-        process::exit(2);
+        let cert = certify_cyclic_rc(&reads, run_multicut, use_exact).unwrap_or_else(|e| {
+            eprintln!("CIRCULAR DNA-RC CERTIFICATION FAILED: {}", e);
+            process::exit(1);
+        });
+        let len = cert.superstring.len() as u128;
+        let lb = cert.lb as u128;
+        let (r_num, r_den, g_num, g_den, gap_pct) = if lb == 0 {
+            (1u128, 1u128, 0u128, 1u128, 0.0)
+        } else {
+            let g1 = gcd_u128(len, lb);
+            let diff = len - lb;
+            let g2 = gcd_u128(diff, lb);
+            (len / g1, lb / g1, diff / g2, lb / g2, 100.0 * (diff as f64) / (lb as f64))
+        };
+        if let Some(ref p) = out_path {
+            fs::write(p, &cert.superstring).unwrap_or_else(|e| {
+                eprintln!("Failed to write {}: {}", p, e);
+                process::exit(1);
+            });
+        }
+        if let Some(ref p) = out_fasta_path {
+            let hdr = format!(
+                "scs-certify variant=cyclic_dna_rc length={} lb={} lb_source={} gap={:.4}%",
+                cert.superstring.len(), cert.lb, cert.lb_source, gap_pct
+            );
+            fs::write(p, format_fasta(&hdr, &cert.superstring)).unwrap_or_else(|e| {
+                eprintln!("Failed to write {}: {}", p, e);
+                process::exit(1);
+            });
+        }
+        let delta_pair = if use_delta {
+            Some(compute_delta_pair(&reads, &cert.superstring))
+        } else {
+            None
+        };
+        let delta_json = delta_pair
+            .as_ref()
+            .map(|(di, do_)| format_delta_json(di, do_))
+            .unwrap_or_default();
+        let opt_json = |v: Option<usize>| v.map(|x| x.to_string()).unwrap_or_else(|| "null".into());
+        let opt_txt = |v: Option<usize>| v.map(|x| x.to_string()).unwrap_or_else(|| "n/a".into());
+        if is_json {
+            println!(
+                "{{\"variant\":\"cyclic_dna_rc\",\"n_raw\":{},\"n_req\":{},\"w_sam_rc_cyc\":{},\"ap_cyc_rc_lb\":{},\"lb\":{},\"lb_source\":\"{}\",\"length\":{},\"winner\":\"{}\",\"bnb_nodes\":{},\"bnb_ms\":{:.3},\"certified_optimal\":{},\"exact_ratio\":\"{}/{}\",\"exact_gap\":\"{}/{}\",\"gap_pct\":{:.6},\"ms\":{:.3},\"superstring\":{}{}}}",
+                cert.n_raw, cert.n_req, cert.w_sam_rc_cyc, opt_json(cert.ap_cyc_rc_lb), cert.lb,
+                cert.lb_source, cert.superstring.len(), cert.winner, cert.bnb_nodes, cert.bnb_ms,
+                cert.superstring.len() == cert.lb, r_num, r_den, g_num, g_den, gap_pct, cert.ms,
+                json_escape(&cert.superstring), delta_json
+            );
+        } else {
+            if out_path.is_none() && out_fasta_path.is_none() {
+                println!("{}", String::from_utf8_lossy(&cert.superstring));
+            }
+            let status = if cert.superstring.len() == cert.lb {
+                "CERTIFIED OPTIMAL (0% gap)".to_string()
+            } else {
+                format!("CERTIFIED <= {:.4}% above OPT (exact gap {}/{}, ratio {}/{})", gap_pct, g_num, g_den, r_num, r_den)
+            };
+            eprintln!("status:       {} [variant=cyclic_dna_rc]", status);
+            eprintln!("length:       {} (winner: {})", cert.superstring.len(), cert.winner);
+            let bnb_note = if cert.bnb_nodes > 0 {
+                format!(", MILP={}n/{:.2}ms", cert.bnb_nodes, cert.bnb_ms)
+            } else {
+                String::new()
+            };
+            eprintln!(
+                "lower_bound:  {} via {} (W_sam_RC_cyc={}, AP_cyc_RC={}{})",
+                cert.lb, cert.lb_source, cert.w_sam_rc_cyc, opt_txt(cert.ap_cyc_rc_lb), bnb_note
+            );
+            eprintln!("instance:     n_raw={}, n_req={}, time={:.2} ms", cert.n_raw, cert.n_req, cert.ms);
+            if let Some((ref di, ref do_)) = delta_pair {
+                print_delta_stderr(di, do_);
+            }
+            eprintln!("verified:     all {} raw DNA reads contained cyclically on forward or RC strand; exact integer bounds hold.", cert.n_raw);
+        }
+        return;
     }
 
     if use_cyclic {
@@ -900,15 +1337,24 @@ fn main() {
                 process::exit(1);
             });
         }
+        let delta_pair = if use_delta {
+            Some(compute_delta_pair(&reads, &cert.superstring))
+        } else {
+            None
+        };
+        let delta_json = delta_pair
+            .as_ref()
+            .map(|(di, do_)| format_delta_json(di, do_))
+            .unwrap_or_default();
         let opt_json = |v: Option<usize>| v.map(|x| x.to_string()).unwrap_or_else(|| "null".into());
         let opt_txt = |v: Option<usize>| v.map(|x| x.to_string()).unwrap_or_else(|| "n/a".into());
         if is_json {
             println!(
-                "{{\"variant\":\"cyclic\",\"n_raw\":{},\"n_req\":{},\"w_sam_1\":{},\"cc_cyc\":{},\"lb\":{},\"lb_source\":\"{}\",\"length\":{},\"winner\":\"{}\",\"bnb_nodes\":{},\"bnb_ms\":{:.3},\"certified_optimal\":{},\"exact_ratio\":\"{}/{}\",\"exact_gap\":\"{}/{}\",\"gap_pct\":{:.6},\"ms\":{:.3},\"superstring\":{}}}",
+                "{{\"variant\":\"cyclic\",\"n_raw\":{},\"n_req\":{},\"w_sam_1\":{},\"cc_cyc\":{},\"lb\":{},\"lb_source\":\"{}\",\"length\":{},\"winner\":\"{}\",\"bnb_nodes\":{},\"bnb_ms\":{:.3},\"certified_optimal\":{},\"exact_ratio\":\"{}/{}\",\"exact_gap\":\"{}/{}\",\"gap_pct\":{:.6},\"ms\":{:.3},\"superstring\":{}{}}}",
                 cert.n_raw, cert.n_req, cert.w_sam_1, opt_json(cert.cc_cyc), cert.lb, cert.lb_source,
                 cert.superstring.len(), cert.winner, cert.bnb_nodes, cert.bnb_ms,
                 cert.superstring.len() == cert.lb, r_num, r_den, g_num, g_den, gap_pct, cert.ms,
-                json_escape(&cert.superstring)
+                json_escape(&cert.superstring), delta_json
             );
         } else {
             if out_path.is_none() && out_fasta_path.is_none() {
@@ -931,6 +1377,9 @@ fn main() {
                 cert.lb, cert.lb_source, cert.w_sam_1, opt_txt(cert.cc_cyc), bnb_note
             );
             eprintln!("instance:     n_raw={}, n_req={}, time={:.2} ms", cert.n_raw, cert.n_req, cert.ms);
+            if let Some((ref di, ref do_)) = delta_pair {
+                print_delta_stderr(di, do_);
+            }
             eprintln!("verified:     all {} raw input strings contained cyclically; exact integer bounds hold.", cert.n_raw);
         }
         return;
@@ -994,15 +1443,24 @@ fn main() {
                 process::exit(1);
             });
         }
+        let delta_pair = if use_delta {
+            Some(compute_delta_pair(&reads, &cert.superstring))
+        } else {
+            None
+        };
+        let delta_json = delta_pair
+            .as_ref()
+            .map(|(di, do_)| format_delta_json(di, do_))
+            .unwrap_or_default();
         let opt_json = |v: Option<usize>| v.map(|x| x.to_string()).unwrap_or_else(|| "null".into());
         let opt_txt = |v: Option<usize>| v.map(|x| x.to_string()).unwrap_or_else(|| "n/a".into());
         if is_json {
             println!(
-                "{{\"variant\":\"dna_rc\",\"n_raw\":{},\"n_req\":{},\"w_sam_rc\":{},\"ap_rc_lb\":{},\"lb\":{},\"lb_source\":\"{}\",\"length\":{},\"winner\":\"{}\",\"bnb_nodes\":{},\"bnb_ms\":{:.3},\"certified_optimal\":{},\"exact_ratio\":\"{}/{}\",\"exact_gap\":\"{}/{}\",\"gap_pct\":{:.6},\"ms\":{:.3},\"superstring\":{}}}",
+                "{{\"variant\":\"dna_rc\",\"n_raw\":{},\"n_req\":{},\"w_sam_rc\":{},\"ap_rc_lb\":{},\"lb\":{},\"lb_source\":\"{}\",\"length\":{},\"winner\":\"{}\",\"bnb_nodes\":{},\"bnb_ms\":{:.3},\"certified_optimal\":{},\"exact_ratio\":\"{}/{}\",\"exact_gap\":\"{}/{}\",\"gap_pct\":{:.6},\"ms\":{:.3},\"superstring\":{}{}}}",
                 cert.n_raw, cert.n_req, cert.w_sam_rc, opt_json(cert.ap_rc_lb), cert.lb, cert.lb_source,
                 cert.superstring.len(), cert.winner, cert.bnb_nodes, cert.bnb_ms,
                 cert.superstring.len() == cert.lb, r_num, r_den, g_num, g_den, gap_pct, cert.ms,
-                json_escape(&cert.superstring)
+                json_escape(&cert.superstring), delta_json
             );
         } else {
             if out_path.is_none() && out_fasta_path.is_none() && out_masked_path.is_none() {
@@ -1025,6 +1483,9 @@ fn main() {
                 cert.lb, cert.lb_source, cert.w_sam_rc, opt_txt(cert.ap_rc_lb), bnb_note
             );
             eprintln!("instance:     n_raw={}, n_req={}, time={:.2} ms", cert.n_raw, cert.n_req, cert.ms);
+            if let Some((ref di, ref do_)) = delta_pair {
+                print_delta_stderr(di, do_);
+            }
             eprintln!("verified:     all {} raw DNA reads contained on forward or RC strand; exact integer bounds hold.", cert.n_raw);
         }
         return;
@@ -1093,12 +1554,21 @@ fn main() {
         });
     }
 
+    let delta_pair = if use_delta {
+        Some(compute_delta_pair(&reads, &cert.superstring))
+    } else {
+        None
+    };
+    let delta_json = delta_pair
+        .as_ref()
+        .map(|(di, do_)| format_delta_json(di, do_))
+        .unwrap_or_default();
     let opt_json = |v: Option<usize>| v.map(|x| x.to_string()).unwrap_or_else(|| "null".into());
     let opt_txt = |v: Option<usize>| v.map(|x| x.to_string()).unwrap_or_else(|| "n/a".into());
     if is_json {
         let req_json: Vec<String> = cert.req.iter().map(|s| json_escape(s)).collect();
         println!(
-            "{{\"mode\":\"{}\",\"n_raw\":{},\"n_req\":{},\"v_size\":{},\"w\":{},\"w_max\":{},\"w_comp\":{},\"w_sam\":{},\"lb_rauzy\":{},\"ap_open_lb\":{},\"lb\":{},\"lb_source\":\"{}\",\"length\":{},\"len_2a\":{},\"len_groo\":{},\"len_m0_multi\":{},\"winner\":\"{}\",\"bnb_nodes\":{},\"bnb_ms\":{:.3},\"certified_optimal\":{},\"exact_ratio\":\"{}/{}\",\"exact_gap\":\"{}/{}\",\"gap_pct\":{:.6},\"ms\":{:.3},\"superstring\":{},\"req\":[{}]}}",
+            "{{\"mode\":\"{}\",\"n_raw\":{},\"n_req\":{},\"v_size\":{},\"w\":{},\"w_max\":{},\"w_comp\":{},\"w_sam\":{},\"lb_rauzy\":{},\"ap_open_lb\":{},\"lb\":{},\"lb_source\":\"{}\",\"length\":{},\"len_2a\":{},\"len_groo\":{},\"len_m0_multi\":{},\"winner\":\"{}\",\"bnb_nodes\":{},\"bnb_ms\":{:.3},\"certified_optimal\":{},\"exact_ratio\":\"{}/{}\",\"exact_gap\":\"{}/{}\",\"gap_pct\":{:.6},\"ms\":{:.3},\"superstring\":{},\"req\":[{}]{}}}",
             cert.mode,
             cert.n_raw,
             cert.n_req,
@@ -1127,6 +1597,7 @@ fn main() {
             cert.ms,
             json_escape(&cert.superstring),
             req_json.join(","),
+            delta_json,
         );
     } else {
         if out_path.is_none() && out_fasta_path.is_none() && out_masked_path.is_none() {
@@ -1164,6 +1635,9 @@ fn main() {
             bnb_note
         );
         eprintln!("instance:     n_raw={}, n_req={}, states={}, time={:.2} ms", cert.n_raw, cert.n_req, cert.v_or_sam_size, cert.ms);
+        if let Some((ref di, ref do_)) = delta_pair {
+            print_delta_stderr(di, do_);
+        }
         eprintln!("verified:     all {} raw input strings contained (O(L+|T|) exact check); exact integer bounds hold.", cert.n_raw);
     }
 }

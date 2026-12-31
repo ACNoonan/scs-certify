@@ -11,11 +11,15 @@ src/                      the library (no dependencies)
   strings.rs                preprocessing, overlaps, periodic-text helpers
   vocab.rs                  the substring trie V
   counts.rs                 forced counts m(s); the bounds W, W_max, W_comp
-  sam.rs                    linear-memory O(L) Generalized Suffix Automaton bound W_sam
+  sam.rs                    linear-memory O(L) SAM bounds (W_sam, W_max, W_sam_RC, W_sam_RC_cyc) and --delta spectrum
+  kmer.rs                   streaming 2-bit De Bruijn k-mer fast path, W_sam, and rolling 2-bit verifier
+  kmer_rc.rs                streaming 2-bit Bidirected k-mer RC, BiGreedy, W_sam_RC, and FMSI masked FASTA
   linear.rs                 O(L) Aho-Corasick preprocessing, linear Greedy, and O(L + |T|) verifier
   rauzy.rs                  O(N alpha(n)) exact LB_Rauzy via SA-IS + LCP + DSU, and O(N + nnz) APSP
   multicut.rs               M_0 Multi-Cut cycle opening + dual-verified AP_open lower bound
+  milp.rs                   pure-Rust exact i128-dual-certified Sparse Branch-and-Cut MILP (Open, Cyclic, RC, Cyclic-RC)
   bnb.rs                    pure-Rust exact integer Carpaneto-Toth ATSP Branch-and-Bound
+  variants.rs               certified Cyclic (--cyclic), DNA-RC (--rc), and Circular DNA-RC (--cyclic --rc) pipelines
   solver.rs                 the paper's algorithm, Sections 2.3 to 7
   improve.rs                trim, O(n) cyclic rotation, Or-Opt, Or-Opt+
   greedy.rs                 Greedy, fast O(n^2) Greedy, and Theorem 4.1 adversarial tie-breaking

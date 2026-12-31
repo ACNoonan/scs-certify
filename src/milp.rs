@@ -23,8 +23,9 @@ use crate::improve::merge_order;
 use crate::linear::{preprocess_linear, verify_all_contained_linear};
 use crate::strings::overlap;
 use crate::variants::{
-    assemble_cyclic_order, assemble_rc_order, cyclic_single_string, preprocess_rc,
-    reverse_complement, verify_all_contained_cyclic, verify_all_contained_rc,
+    assemble_cyclic_order, assemble_cyclic_rc_order, assemble_rc_order, cyclic_single_string,
+    preprocess_rc, reverse_complement, verify_all_contained_cyclic, verify_all_contained_cyclic_rc,
+    verify_all_contained_rc,
 };
 
 const DUAL_SCALE: i128 = 1_000_000;
@@ -546,15 +547,37 @@ impl DualSimplex {
 
 /// Separate violated directed cycle inequalities `sum_{e in C} x_e <= |C| - 1`
 /// on `n_nodes` vertices with edge variables `edge_vars: &[(u, v, var_idx)]`.
-/// - When `allow_full_cycle` is `true` (Cyclic SCS), only cuts cycles with `|C| < n_nodes`.
+/// - When `full_cycle_len` is `Some(k_full)` (Cyclic SCS: `Some(n)`, Cyclic DNA-RC: `Some(n)`),
+///   a cycle is valid (not cut) ONLY if `|C| == k_full` AND (when `rc_pair_mod` is `Some(n)`)
+///   all vertices in `C` belong to distinct canonical pairs `u % n`.
 /// - First extracts exact integer cycles (`x_e > 0.99`), then uses exact Dijkstra shortest-path
 ///   separation on weights `1 - x_e` to find violated fractional cycles (`sum (1 - x_e) < 1 - 1e-4`).
 fn separate_cycle_cuts(
     n_nodes: usize,
     edge_vars: &[(usize, usize, usize)],
     x: &[f64],
-    allow_full_cycle: bool,
+    full_cycle_len: Option<usize>,
+    rc_pair_mod: Option<usize>,
 ) -> (Vec<Vec<usize>>, bool) {
+    let is_valid_full_cycle = |nodes: &[usize]| -> bool {
+        let Some(k_full) = full_cycle_len else {
+            return false;
+        };
+        if nodes.len() != k_full {
+            return false;
+        }
+        if let Some(n_pairs) = rc_pair_mod {
+            let mut seen_p = vec![false; n_pairs];
+            for &u in nodes {
+                let p = u % n_pairs;
+                if seen_p[p] {
+                    return false;
+                }
+                seen_p[p] = true;
+            }
+        }
+        true
+    };
     // Build adjacency of positive edges.
     let mut adj: Vec<Vec<(usize, usize, f64)>> = vec![Vec::new(); n_nodes];
     let mut int_nxt = vec![usize::MAX; n_nodes];
@@ -594,7 +617,7 @@ fn separate_cycle_cuts(
         }
         if cur != usize::MAX && state[cur] == 1 {
             let cyc = &path[pos[cur]..];
-            if !allow_full_cycle || cyc.len() < n_nodes {
+            if !is_valid_full_cycle(cyc) {
                 let mut eids = Vec::with_capacity(cyc.len());
                 let mut sum_x = 0.0;
                 let mut ok = true;
@@ -676,16 +699,18 @@ fn separate_cycle_cuts(
 
         if dist[u] < budget {
             let cyc_len = hop_cnt[u];
-            if cyc_len >= 2 && (!allow_full_cycle || cyc_len < n_nodes) {
+            if cyc_len >= 2 {
                 let mut eids = vec![vid];
+                let mut cnodes = vec![u];
                 let mut cur = u;
                 let mut guard = 0usize;
                 while cur != v && cur != usize::MAX && guard <= n_nodes {
                     eids.push(prev_vid[cur]);
                     cur = prev_node[cur];
+                    cnodes.push(cur);
                     guard += 1;
                 }
-                if cur == v && eids.len() == cyc_len {
+                if cur == v && eids.len() == cyc_len && !is_valid_full_cycle(&cnodes) {
                     let mut key = eids.clone();
                     key.sort_unstable();
                     if !seen_key.contains(&key) {
@@ -742,7 +767,8 @@ fn run_sparse_branch_and_cut<F>(
     n_nodes: usize,
     edge_vars: &[(usize, usize, usize)],
     branch_vars: &[usize],
-    allow_full_cycle: bool,
+    full_cycle_len: Option<usize>,
+    rc_pair_mod: Option<usize>,
     tot_len: usize,
     initial_best_len: usize,
     initial_best_str: Option<Vec<u8>>,
@@ -784,7 +810,8 @@ where
                     };
                 }
                 let x = root_lp.primal_x();
-                let (cuts, is_int) = separate_cycle_cuts(n_nodes, edge_vars, &x, allow_full_cycle);
+                let (cuts, is_int) =
+                    separate_cycle_cuts(n_nodes, edge_vars, &x, full_cycle_len, rc_pair_mod);
                 if cuts.is_empty() {
                     if is_int {
                         if let Some((ov_val, cand)) = eval_integer_sol(&x) {
@@ -877,8 +904,13 @@ where
                         break;
                     }
                     x = node.lp.primal_x();
-                    let (cuts, all_edges_int) =
-                        separate_cycle_cuts(n_nodes, edge_vars, &x, allow_full_cycle);
+                    let (cuts, all_edges_int) = separate_cycle_cuts(
+                        n_nodes,
+                        edge_vars,
+                        &x,
+                        full_cycle_len,
+                        rc_pair_mod,
+                    );
                     if cuts.is_empty() {
                         // Also check all branch variables (including `z_i` in RC) are integral.
                         is_int = all_edges_int
@@ -988,8 +1020,13 @@ where
                         ch_fathomed = true;
                     } else {
                         let cx = child_lp.primal_x();
-                        let (cuts, all_e_int) =
-                            separate_cycle_cuts(n_nodes, edge_vars, &cx, allow_full_cycle);
+                        let (cuts, all_e_int) = separate_cycle_cuts(
+                            n_nodes,
+                            edge_vars,
+                            &cx,
+                            full_cycle_len,
+                            rc_pair_mod,
+                        );
                         if cuts.is_empty()
                             && all_e_int
                             && branch_vars
@@ -1162,7 +1199,8 @@ pub fn solve_exact_milp_open(
         n,
         &edge_vars,
         &branch_vars,
-        false,
+        None,
+        None,
         tot_len,
         init_len,
         init_str,
@@ -1315,7 +1353,8 @@ pub fn solve_exact_milp_cyclic(
         n,
         &edge_vars,
         &branch_vars,
-        true,
+        Some(n),
+        None,
         tot_len,
         init_len,
         init_str,
@@ -1612,7 +1651,8 @@ pub fn solve_exact_milp_rc(
         m,
         &edge_vars,
         &branch_vars,
-        false,
+        None,
+        Some(n),
         tot_len,
         init_len,
         init_str,
@@ -1653,6 +1693,305 @@ pub fn solve_exact_milp_rc(
             }
             let cand = assemble_rc_order(&all_2n, &ord);
             verify_all_contained_rc(&cand, &req).ok()?;
+            let exact_ov = (tot_len as i64) - (cand.len() as i64);
+            Some((exact_ov, cand))
+        },
+    );
+    Ok(Some(res))
+}
+
+/// Exact pure-Rust sparse `E_+` Branch-and-Cut MILP for **Circular Double-Stranded DNA
+/// (Cyclic SCS-RC)** over all `(n - 1)! * 2^n` oriented Hamiltonian cycles on the `2n`-vertex
+/// doubled graph (returns `Ok(None)` if `|E_+| > max_edges`).
+///
+/// Shares the exact lossless pair-component strand-disjoint collapse of `solve_exact_milp_rc`
+/// and permits a single valid `n`-cycle covering all `n` distinct canonical pairs while cutting
+/// every proper subtour (`|C| != n` or duplicate canonical pair `{i, n+i}`).
+pub fn solve_exact_milp_cyclic_rc(
+    raw_reads: &[Vec<u8>],
+    initial_witness: Option<&[u8]>,
+    max_edges: usize,
+    max_nodes: usize,
+    time_limit_ms: f64,
+) -> Result<Option<BnbResult>, String> {
+    let req = preprocess_rc(raw_reads)?;
+    let n = req.len();
+    if n <= 1 {
+        let w = if n == 0 {
+            Vec::new()
+        } else {
+            cyclic_single_string(&req[0])
+        };
+        let l = w.len();
+        return Ok(Some(BnbResult {
+            proven_optimal: true,
+            superstring: Some(w),
+            best_len: l,
+            root_lb: l,
+            final_lb: l,
+            nodes: 1,
+            ms: 0.0,
+        }));
+    }
+
+    let tot_len: usize = req.iter().map(|s| s.len()).sum();
+    let m = 2 * n;
+    let mut all_2n = Vec::with_capacity(m);
+    for s in &req {
+        all_2n.push(s.clone());
+    }
+    for s in &req {
+        all_2n.push(reverse_complement(s)?);
+    }
+
+    let mut edges: Vec<(usize, usize, i64)> = Vec::new();
+    for u in 0..m {
+        for v in 0..m {
+            if (u % n) != (v % n) {
+                let ov = overlap(&all_2n[u], &all_2n[v]) as i64;
+                if ov > 0 {
+                    edges.push((u, v, ov));
+                    if edges.len() > max_edges {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+    }
+    let m_e = edges.len();
+    if m_e == 0 {
+        let ord: Vec<usize> = (0..n).collect();
+        let w = assemble_cyclic_rc_order(&all_2n, &ord);
+        let l = w.len();
+        return Ok(Some(BnbResult {
+            proven_optimal: true,
+            superstring: Some(w),
+            best_len: l,
+            root_lb: l,
+            final_lb: l,
+            nodes: 1,
+            ms: 0.0,
+        }));
+    }
+
+    let (init_len, init_str) = if let Some(w) = initial_witness {
+        verify_all_contained_cyclic_rc(w, &req)?;
+        (w.len(), Some(w.to_vec()))
+    } else {
+        (usize::MAX, None)
+    };
+
+    // Exact lossless pair-component decomposition for Circular DNA-RC.
+    let mut pair_adj = vec![Vec::new(); n];
+    let mut pair_has_cross = vec![false; n];
+    for &(u, v, _) in &edges {
+        let pu = u % n;
+        let pv = v % n;
+        pair_adj[pu].push(pv);
+        pair_adj[pv].push(pu);
+        if (u < n) != (v < n) {
+            pair_has_cross[pu] = true;
+            pair_has_cross[pv] = true;
+        }
+    }
+    let mut comp_id = vec![usize::MAX; n];
+    let mut comp_has_cross = Vec::new();
+    let mut comp_rep = Vec::new();
+    for s in 0..n {
+        if comp_id[s] != usize::MAX {
+            continue;
+        }
+        let cid = comp_rep.len();
+        comp_rep.push(s);
+        let mut cross = false;
+        let mut stack = vec![s];
+        comp_id[s] = cid;
+        while let Some(cur) = stack.pop() {
+            if pair_has_cross[cur] {
+                cross = true;
+            }
+            for &nb in &pair_adj[cur] {
+                if comp_id[nb] == usize::MAX {
+                    comp_id[nb] = cid;
+                    stack.push(nb);
+                }
+            }
+        }
+        comp_has_cross.push(cross);
+    }
+
+    let mut z_fixed_plus = vec![false; n];
+    for i in 0..n {
+        let cid = comp_id[i];
+        if !comp_has_cross[cid] || i == comp_rep[cid] {
+            z_fixed_plus[i] = true;
+        }
+    }
+
+    let active_edges: Vec<(usize, usize, i64)> = edges
+        .into_iter()
+        .filter(|&(u, v, _)| {
+            let u_dead = u >= n && z_fixed_plus[u - n];
+            let v_dead = v >= n && z_fixed_plus[v - n];
+            !u_dead && !v_dead
+        })
+        .collect();
+    let m_e = active_edges.len();
+    if m_e == 0 {
+        let ord: Vec<usize> = (0..n).collect();
+        let w = assemble_cyclic_rc_order(&all_2n, &ord);
+        let l = w.len();
+        return Ok(Some(BnbResult {
+            proven_optimal: true,
+            superstring: Some(w),
+            best_len: l,
+            root_lb: l,
+            final_lb: l,
+            nodes: 1,
+            ms: 0.0,
+        }));
+    }
+
+    let mut z_col = vec![usize::MAX; n];
+    let mut n_z = 0usize;
+    for i in 0..n {
+        if !z_fixed_plus[i] {
+            z_col[i] = n_z;
+            n_z += 1;
+        }
+    }
+
+    let n_var = n_z + m_e;
+    let mut w_int = vec![0i64; n_var];
+    let mut out_inc = vec![Vec::new(); m];
+    let mut in_inc = vec![Vec::new(); m];
+    let mut edge_vars = Vec::with_capacity(m_e);
+    for (idx, &(u, v, w)) in active_edges.iter().enumerate() {
+        let vid = n_z + idx;
+        w_int[vid] = w;
+        out_inc[u].push(vid);
+        in_inc[v].push(vid);
+        edge_vars.push((u, v, vid));
+    }
+
+    let mut rows = Vec::new();
+    for i in 0..n {
+        if z_fixed_plus[i] {
+            if out_inc[i].len() > 1 {
+                rows.push(SparseRow {
+                    terms: out_inc[i].iter().map(|&vid| (vid, 1)).collect(),
+                    rhs: 1,
+                });
+            }
+            if in_inc[i].len() > 1 {
+                rows.push(SparseRow {
+                    terms: in_inc[i].iter().map(|&vid| (vid, 1)).collect(),
+                    rhs: 1,
+                });
+            }
+        } else {
+            let zc = z_col[i];
+            if !out_inc[i].is_empty() {
+                let mut terms: Vec<(usize, i8)> = out_inc[i].iter().map(|&vid| (vid, 1)).collect();
+                terms.push((zc, -1));
+                rows.push(SparseRow { terms, rhs: 0 });
+            }
+            if !in_inc[i].is_empty() {
+                let mut terms: Vec<(usize, i8)> = in_inc[i].iter().map(|&vid| (vid, 1)).collect();
+                terms.push((zc, -1));
+                rows.push(SparseRow { terms, rhs: 0 });
+            }
+            let ni = n + i;
+            if !out_inc[ni].is_empty() {
+                let mut terms: Vec<(usize, i8)> = out_inc[ni].iter().map(|&vid| (vid, 1)).collect();
+                terms.push((zc, 1));
+                rows.push(SparseRow { terms, rhs: 1 });
+            }
+            if !in_inc[ni].is_empty() {
+                let mut terms: Vec<(usize, i8)> = in_inc[ni].iter().map(|&vid| (vid, 1)).collect();
+                terms.push((zc, 1));
+                rows.push(SparseRow { terms, rhs: 1 });
+            }
+        }
+    }
+    // Pre-add 2-cycle cuts only when n >= 3 (for n == 2, a 2-cycle IS a valid full cycle!).
+    if n >= 3 {
+        for (idx, &(u, v, _)) in active_edges.iter().enumerate() {
+            if u < v {
+                let vid = n_z + idx;
+                if let Some(&rvid) = out_inc[v].iter().find(|&&e| active_edges[e - n_z].1 == u) {
+                    rows.push(SparseRow {
+                        terms: vec![(vid, 1), (rvid, 1)],
+                        rhs: 1,
+                    });
+                }
+            }
+        }
+    }
+
+    let lp = DualSimplex::new(w_int, rows, vec![0; n_var], vec![1; n_var]);
+    let branch_vars: Vec<usize> = (0..n_var).collect();
+
+    let res = run_sparse_branch_and_cut(
+        lp,
+        m,
+        &edge_vars,
+        &branch_vars,
+        Some(n),
+        Some(n),
+        tot_len,
+        init_len,
+        init_str,
+        max_nodes,
+        time_limit_ms,
+        |x| {
+            let mut active = vec![false; m];
+            for i in 0..n {
+                if z_fixed_plus[i] || x[z_col[i]] > 0.5 {
+                    active[i] = true;
+                } else {
+                    active[n + i] = true;
+                }
+            }
+            let mut nxt = vec![usize::MAX; m];
+            let mut has_in = vec![false; m];
+            for (idx, &(u, v, _)) in active_edges.iter().enumerate() {
+                if x[n_z + idx] > 0.5 {
+                    if !active[u] || !active[v] || nxt[u] != usize::MAX || has_in[v] {
+                        return None;
+                    }
+                    nxt[u] = v;
+                    has_in[v] = true;
+                }
+            }
+            let mut ord = Vec::with_capacity(n);
+            let mut seen = vec![false; m];
+            for u in 0..m {
+                if active[u] && !has_in[u] && !seen[u] {
+                    let mut cur = u;
+                    while cur != usize::MAX && !seen[cur] {
+                        seen[cur] = true;
+                        ord.push(cur);
+                        cur = nxt[cur];
+                    }
+                }
+            }
+            // If all n active vertices lie on a single closed n-cycle, walk from the first active vertex.
+            if ord.is_empty() {
+                if let Some(start) = (0..m).find(|&u| active[u]) {
+                    let mut cur = start;
+                    while cur != usize::MAX && !seen[cur] {
+                        seen[cur] = true;
+                        ord.push(cur);
+                        cur = nxt[cur];
+                    }
+                }
+            }
+            if ord.len() != n {
+                return None;
+            }
+            let cand = assemble_cyclic_rc_order(&all_2n, &ord);
+            verify_all_contained_cyclic_rc(&cand, &req).ok()?;
             let exact_ov = (tot_len as i64) - (cand.len() as i64);
             Some((exact_ov, cand))
         },
