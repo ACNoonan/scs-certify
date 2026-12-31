@@ -1,0 +1,32 @@
+# AMD Ryzen AI MAX+ 395, Linux. LKH-3.0.15 (sha256 of LKH-3.0.15.tgz: c582c106624d548d875379dbe9398169f1c7e879a5a263b54014fdc8587c6e2a).
+# One run per setting, pinned to one core, with up to three datasets running at once on separate cores.
+# Excludes input conversion and the contraction step.
+dataset	setting	seconds	mb
+HTT_SpCas9_23nt	stock	32.18	20
+HTT_SpCas9_23nt	strong	42.12	20
+SARS2_reads_3k_r100	stock	2.88	42
+SARS2_reads_3k_r100	strong	2.91	42
+Scer_chrI_23k_r100	stock	0.01	3
+Scer_chrI_23k_r100	strong	0.01	3
+Ecoli_30kb_10x_r150	stock	1.13	23
+Ecoli_30kb_10x_r150	strong	1.13	23
+Chukhin_r4_P8	stock	0.00	3
+Chukhin_r4_P8	strong	0.00	4
+Chukhin_r6_P21	stock	0.00	3
+Chukhin_r6_P21	strong	0.00	3
+LocalTrap_k8	stock	0.00	4
+LocalTrap_k8	strong	0.00	4
+HiFi_VNTR_n500_r1000	stock	0.78	7
+HiFi_VNTR_n500_r1000	strong	0.39	7
+phiX174_k31_full	stock	11.69	128
+phiX174_k31_full	strong	11.61	128
+Ecoli_100kb_10x_r150	stock	17.22	179
+Ecoli_100kb_10x_r150	strong	17.39	179
+Ecoli_full_10x_r150	stock	1.80	4
+Ecoli_full_10x_r150	strong	120.06	5
+HTT_human_k31_full	stock	209.96	728
+HTT_human_k31_full	strong	180.65	728
+Scer_chrI_k31_full	stock	0.05	4
+Scer_chrI_k31_full	strong	0.05	5
+Ecoli_300kb_10x_r150	stock	>900	-
+Ecoli_300kb_10x_r150	strong	>900	-

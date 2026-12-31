@@ -517,6 +517,47 @@ Times are medians of 5 interleaved runs pinned to one core of an AMD Ryzen AI MA
 the full genome (one run, default threading). `./reproduce.sh` does not rebuild this section;
 [h2h_lazy_scs/bench.py](h2h_lazy_scs/bench.py) does, given both binaries and the RefSeq files.
 
+### 12. Against LKH-3
+
+[h2h_lkh/lkh_RESULTS.txt](h2h_lkh/lkh_RESULTS.txt). A superstring instance converts exactly to
+an asymmetric travelling salesman problem, so
+[LKH-3](https://github.com/keldhelsgaun/LKH) (3.0.15), a leading heuristic for that problem, is a
+strong general-purpose baseline. These are the datasets of section 11.
+
+| Dataset | LKH cities | `scs-certify` length | LKH length | `scs-certify` | LKH |
+|---|---:|---:|---:|---:|---:|
+| `phiX174_k31_full` | 5,357 | 5,386 | 5,386 | 5 ms | 12 s |
+| `HTT_human_k31_full` | 13,437 | 13,468 | 13,468 | 6 ms | 181 s |
+| `SARS2_k31_full` | 2 (merged) | 29,901 | 29,901 | 11 ms | not needed |
+| `Scer_chrI_k31_full` | 174 (merged) | 227,910 | 227,910 | 70 ms | 0.05 s |
+| `HTT_SpCas9_23nt` | 949 | 10,047 | 10,047 | 5 ms | 32 s |
+| `SARS2_reads_3k_r100` | 2,851 | 29,880 | 29,880 | 19 ms | 2.88 s |
+| `Scer_chrI_23k_r100` | 36 (merged) | 229,664 | 229,664 | 470 ms | 0.01 s |
+| `Ecoli_30kb_10x_r150` | 1,929 | 29,959 | 29,959 | 20 ms | 1.13 s |
+| `Ecoli_100kb_10x_r150` | 6,437 | 99,993 | 99,993 | 80 ms | 17 s |
+| `Ecoli_300kb_10x_r150` | 19,325 | 298,883 | none | 379 ms | over 900 s |
+| `Chukhin_r4_P8` | 21 | 698 | 698 | 3 ms | under 0.01 s |
+| `Chukhin_r6_P21` | 31 | 1,796 | 1,796 | 4 ms | under 0.01 s |
+| `LocalTrap_k8` | 7 | 35 | 35 | 2 ms | under 0.01 s |
+| `HiFi_VNTR_n500_r1000` | 491 | 89,390 | 89,390 | 64 ms | 0.39 s |
+| `Ecoli_full_10x_r150` | 162 (merged) | 4,602,071 | 4,602,122 | 43.5 s | 1.80 s |
+
+- **Length:** 13 ties, one shorter answer for `scs-certify` (the full *E. coli* genome, by 51),
+  and one input where LKH returned nothing within 15 minutes.
+- **The hard instances are not hard for LKH.** It solves both `Chukhin` rows and `LocalTrap_k8`
+  in about 10 ms or less.
+- **Merged rows:** LKH reads at most 20,000 cities, so for four larger inputs we first joined
+  strings that are each other's unique longest overlap. That can rule out the best answer, so the
+  *E. coli* result may reflect the merging and not LKH. The times in these rows leave out the
+  merging step, so they are not a speed comparison.
+- **Speed on the other rows:** on real data LKH took from 1.1 seconds to over 15 minutes, against
+  5 to 379 ms.
+
+LKH had two settings with one run each, and the shorter answer counts (the faster on a tie). It
+was given our proven lower bound so it could stop on reaching it, and its time leaves out
+converting the input. Both tools were pinned to one core, except `scs-certify` on the full genome.
+[h2h_lkh/bench.py](h2h_lkh/bench.py) has the rules and one setting we changed after a smoke test.
+
 ## Limits
 
 - **Worst-case 2x guarantee applies only when the full-trie 2-approximation runs; `euler_sam`

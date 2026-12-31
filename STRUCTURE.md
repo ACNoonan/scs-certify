@@ -41,6 +41,8 @@ certify/                  CLI binary (scs-certify) and certify_bench claim
 h2h_lazy_scs/             claim: output no longer than lazy-scs on 15 datasets
   bench.py                  runs both tools and checks every output; needs the lazy-scs binary and
                             RefSeq files, so reproduce.sh does not run it
+h2h_lkh/                  claim: matches or beats LKH-3 on length, far faster on unmerged real data
+  bench.py, lkh_io.rs       rules and runner; conversion to and from LKH's format (rustc -O lkh_io.rs)
 
 <other claims>/           same layout: <claim>.rs, <claim>_RESULTS.txt, <claim>_TIMINGS.txt
 
