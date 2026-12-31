@@ -1,0 +1,14 @@
+# AMD Ryzen AI MAX+ 395, Linux, one core. Concorde co031219 with QSopt, scs-certify v0.6.0. One run each.
+dataset	concorde_s	default_s	exact_s
+P4b_Bin_N54_b0000	0.077	0.009	0.012
+P4b_Bin_N54_b0001	0.225	0.009	0.012
+P4b_Bin_N54_b0011	5.547	0.008	0.013
+random_G20000_n1000_l100	0.632	0.013	0.012
+repeats_G20000_n1000_l100	0.463	0.320	0.317
+HTT_SpCas9_23nt	0.669	0.006	0.005
+SARS2_reads_3k_r100	3.849	0.026	0.025
+Ecoli_30kb_10x_r150	2.559	0.035	0.030
+Chukhin_r4_P8	0.008	0.005	0.003
+Chukhin_r6_P21	0.014	0.003	0.003
+LocalTrap_k8	0.004	0.003	0.002
+HiFi_VNTR_n500_r1000	0.455	0.122	0.123

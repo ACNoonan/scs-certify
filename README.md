@@ -24,6 +24,9 @@ On reads covering the whole 4.64 Mb *E. coli* genome (309,443 reads, 46.4 millio
 characters), its answer is within 53 characters, or 0.0012%, of the shortest possible. That
 run took 44 seconds and 5.3 GB of memory ([section 11](#11-against-lazy-scs)).
 
+On 12 smaller inputs, the exact solver Concorde independently confirmed that the `--exact` answer
+is the shortest possible ([section 14](#14-against-concorde)).
+
 It is a Rust library and command line tool with no dependencies. It works on any text and has
 extra modes for DNA: k-mers, circular genomes and reverse complements. It is not a genome
 assembler, because it assumes the reads contain no errors.
@@ -603,6 +606,40 @@ running. The shorter length is in bold.
   On this 16-core machine `scs2` is faster on 4 of 21, including the full *E. coli* genome (15 s
   against 47 s).
 - **Memory:** `scs2` needs about twice as much on the largest inputs.
+
+### 14. Against Concorde
+
+[h2h_concorde/concorde_RESULTS.txt](h2h_concorde/concorde_RESULTS.txt).
+[Concorde](https://www.math.uwaterloo.ca/tsp/concorde/) is an exact travelling salesman solver.
+It got the symmetric form of each instance with no hint of our answer, so it is an independent
+check of the certificates as well as a rival. The 12 cases were fixed before the run.
+
+| Dataset | strings | Concorde optimum | `--exact` length | proven by `--exact` | `--exact` | Concorde |
+|---|---:|---:|---:|---|---:|---:|
+| `P4b_Bin_N54_b0000` | 54 | 11,816 | 11,816 | yes | 12 ms | 77 ms |
+| `P4b_Bin_N54_b0001` | 54 | 11,872 | 11,872 | yes | 12 ms | 225 ms |
+| `P4b_Bin_N54_b0011` | 54 | 11,928 | 11,928 | yes | 13 ms | 5.5 s |
+| `random_G20000_n1000_l100` | 979 | 19,793 | 19,793 | yes | 12 ms | 632 ms |
+| `repeats_G20000_n1000_l100` | 917 | 17,302 | 17,302 | no (bound 17,299) | 317 ms | 463 ms |
+| `HTT_SpCas9_23nt` | 948 | 10,047 | 10,047 | yes | 5 ms | 669 ms |
+| `SARS2_reads_3k_r100` | 2,850 | 29,880 | 29,880 | yes | 25 ms | 3.8 s |
+| `Ecoli_30kb_10x_r150` | 1,928 | 29,959 | 29,959 | yes | 30 ms | 2.6 s |
+| `Chukhin_r4_P8` | 20 | 698 | 698 | yes | 3 ms | 8 ms |
+| `Chukhin_r6_P21` | 30 | 1,796 | 1,796 | yes | 3 ms | 14 ms |
+| `LocalTrap_k8` | 6 | 35 | 35 | yes | 2 ms | 4 ms |
+| `HiFi_VNTR_n500_r1000` | 490 | 89,390 | 89,390 | yes | 123 ms | 455 ms |
+
+- **Every `--exact` answer is the true optimum**, confirmed by Concorde on all 12.
+- **Proof:** `--exact` proves 11 of 12. On `repeats_G20000_n1000_l100` it finds the shortest
+  answer but stops with a gap of 3, while Concorde proves it in under half a second.
+- **Without `--exact`,** the answer is longer than the optimum on two of the three `P4b` instances
+  (by 168 and 56), and the bound is about 10% low on all three.
+- **Speed:** `--exact` took less time on all 12, though on the unproven case it did not finish the
+  proof. Concorde is a 2003 release with its default LP solver, QSopt, and its time leaves out
+  converting the input.
+
+The three `P4b` input files are not in this repository, so those rows can't be rerun from it yet.
+[h2h_concorde/bench.py](h2h_concorde/bench.py) runs the rest.
 
 ## Limits
 
