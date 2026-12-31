@@ -4,7 +4,7 @@ Give it a pile of strings. It finds a short string that contains all of them, an
 how far that answer can be from the shortest one possible. Often the answer is zero.
 
 ```bash
-cargo install scs-certify
+brew install ACNoonan/tap/scs-certify   # or: cargo install scs-certify
 printf "GATTACA\nTACAGA\nAGATT\n" | scs-certify
 ```
 
