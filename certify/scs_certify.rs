@@ -63,7 +63,7 @@ enum InputFormat {
     Fastq,
 }
 
-fn parse_input(raw: &str, fmt: InputFormat) -> Vec<Vec<u8>> {
+fn parse_input(raw: &str, fmt: InputFormat, keep_empty_lines: bool) -> Vec<Vec<u8>> {
     match fmt {
         InputFormat::Fasta => {
             let mut out = Vec::new();
@@ -105,11 +105,16 @@ fn parse_input(raw: &str, fmt: InputFormat) -> Vec<Vec<u8>> {
             }
             out
         }
-        InputFormat::Lines => raw
-            .lines()
-            .filter(|l| !l.is_empty())
-            .map(|l| l.as_bytes().to_vec())
-            .collect(),
+        InputFormat::Lines => {
+            if keep_empty_lines {
+                raw.lines().map(|l| l.as_bytes().to_vec()).collect()
+            } else {
+                raw.lines()
+                    .filter(|l| !l.is_empty())
+                    .map(|l| l.as_bytes().to_vec())
+                    .collect()
+            }
+        }
     }
 }
 
@@ -236,6 +241,29 @@ fn verify_exact(
         }
     }
     Ok(())
+}
+
+/// Decide whether Stage 6b should skip full-trie exact 2-approx escalation.
+/// Never skips when `--exact` (`use_exact`) is requested, and guards subtraction
+/// against `lb > best_len` so invalid bounds reach `verify_exact` without underflow.
+fn should_skip_full_trie(
+    n_req: usize,
+    best_len: usize,
+    lb: usize,
+    is_acgt_kmer_set: bool,
+    use_exact: bool,
+) -> bool {
+    if use_exact || n_req <= 200 {
+        return false;
+    }
+    if is_acgt_kmer_set {
+        return true;
+    }
+    if lb == 0 || best_len <= lb {
+        return false;
+    }
+    let gap = best_len - lb;
+    gap <= 2 || gap.saturating_mul(2000) < lb
 }
 
 fn certify_reads(
@@ -589,14 +617,12 @@ fn certify_reads(
     }
 
     // Stage 6b: Escalate to full-trie exact 2-approx + W_max + W_comp ONLY if a gap still remains
-    // and the instance fits within the full-trie budget. Skip full-trie escalation on medium/large
-    // inputs (n_req > 200) when either (a) the input is an ACGT k-mer set (already covered by
-    // euler_dbg + SAM period + M0), or (b) compact fast-path already closed the gap to <= 2 bytes
-    // or < 0.05% (avoids ~40x O(L^2) trie overhead chasing 1-byte gaps on ASCII string tables).
-    let tiny_gap_skip = req.len() > 200
-        && lb > 0
-        && (best_s.len() - lb <= 2 || (best_s.len() - lb) * 2000 < lb);
-    let skip_full_trie = (is_acgt_kmer_set && req.len() > 200) || tiny_gap_skip;
+    // and the instance fits within the full-trie budget. When `--exact` is NOT set, skip full-trie
+    // escalation on medium/large inputs (n_req > 200) when either (a) the input is an ACGT k-mer
+    // set (already covered by euler_dbg + SAM period + M0), or (b) compact fast-path already closed
+    // the gap to <= 2 bytes or < 0.05% (avoids ~40x O(L^2) trie overhead chasing tiny gaps).
+    let skip_full_trie =
+        should_skip_full_trie(req.len(), best_s.len(), lb, is_acgt_kmer_set, use_exact);
     if best_s.len() > lb && allow_full_trie && len_2a.is_none() && !skip_full_trie {
         let res = solve_scs_2approx(&req);
         mode = "full_2approx_escalated";
@@ -741,14 +767,26 @@ fn self_test() {
 
     // Bioinformatics parser self-tests: FASTQ + k-mer extraction + ACGT filtering + FASTA formatting
     let fq = "@r1\nGATTACA\n+\nIIIIIII\n@r2\nTACAGA\n+\nIIIIII\n@r3\nAGATT\n+\nIIIII\n";
-    let fq_reads = parse_input(fq, InputFormat::Fastq);
+    let fq_reads = parse_input(fq, InputFormat::Fastq, false);
     assert_eq!(fq_reads.len(), 3);
     let c_fq = certify_reads(&fq_reads, true, true, false, false).expect("FASTQ self-test failed");
     assert_eq!(c_fq.superstring.len(), 10);
     assert_eq!(c_fq.lb, 10);
 
+    // Blank-line preservation in pack mode vs filtering in default line mode
+    assert_eq!(parse_input("foo\n\nbar\n", InputFormat::Lines, false).len(), 2);
+    assert_eq!(
+        parse_input("foo\n\nbar\n", InputFormat::Lines, true),
+        vec![b"foo".to_vec(), Vec::new(), b"bar".to_vec()]
+    );
+    // Escalation-skip predicate: disabled under --exact, safe when lb > best_len
+    assert!(should_skip_full_trie(250, 1002, 1000, false, false));
+    assert!(!should_skip_full_trie(250, 1002, 1000, false, true));
+    assert!(!should_skip_full_trie(250, 999, 1000, false, false));
+    assert!(!should_skip_full_trie(200, 1001, 1000, false, false));
+
     let fa_n = ">seq1\nacgtNNacgtac\n";
-    let fa_seqs = parse_input(fa_n, InputFormat::Fasta);
+    let fa_seqs = parse_input(fa_n, InputFormat::Fasta, false);
     let km = extract_kmers(&fa_seqs, 4, true);
     assert_eq!(km, vec![b"ACGT".to_vec(), b"CGTA".to_vec(), b"GTAC".to_vec()]);
     let c_km = certify_reads(&km, true, true, false, false).expect("k-mer self-test failed");
@@ -1019,7 +1057,7 @@ fn main() {
             "--pack" => {
                 idx += 1;
                 if idx >= args.len() {
-                    eprintln!("Missing format (rust|c|ts|json) after --pack");
+                    eprintln!("Missing format (rust|c|ts|js|json) after --pack");
                     process::exit(2);
                 }
                 pack_fmt = Some(PackFormat::parse(&args[idx]).unwrap_or_else(|e| {
@@ -1040,7 +1078,7 @@ fn main() {
                 pack_prefix = args[idx].clone();
             }
             "-h" | "--help" => {
-                eprintln!("Usage: scs-certify [--cyclic] [--rc] [--exact] [--compact] [--delta] [--pack rust|c|ts|json] [--prefix <NAME>] [--fasta|--fastq] [--kmers <k>] [--acgt] [--json] [--out <file>] [--out-fasta <file>] [--out-masked <file>] [--mask-mode min|max] [--no-greedy] [--no-multicut] [--self-test] [file]");
+                eprintln!("Usage: scs-certify [--cyclic] [--rc] [--exact] [--compact] [--delta] [--pack rust|c|ts|js|json] [--prefix <NAME>] [--fasta|--fastq] [--kmers <k>] [--acgt] [--json] [--out <file>] [--out-fasta <file>] [--out-masked <file>] [--mask-mode min|max] [--no-greedy] [--no-multicut] [--self-test] [file]");
                 return;
             }
             _ if a.starts_with('-') => {
@@ -1076,12 +1114,13 @@ fn main() {
         Some(ref p) => detect_format_from_path(p),
         None => InputFormat::Lines,
     });
-    let parsed = parse_input(&raw, fmt);
+    let parsed = parse_input(&raw, fmt, pack_fmt.is_some());
 
     // Direct streaming 2-bit k-mer ingestion fast path (`--kmers k`, `2 <= k <= 63`):
     // avoids allocating `Vec<Vec<u8>>` per k-mer, sorting, and Aho-Corasick preprocessing.
+    // Disabled when `--pack` is requested so the packer receives the extracted k-mers.
     if let Some(k) = kmer_k {
-        if (2..=63).contains(&k) && run_greedy && !use_cyclic {
+        if (2..=63).contains(&k) && run_greedy && !use_cyclic && pack_fmt.is_none() {
             let t_stream = Instant::now();
             if use_rc {
                 if let Some(mut krc) =

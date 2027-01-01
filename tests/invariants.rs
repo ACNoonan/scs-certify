@@ -1303,10 +1303,37 @@ fn pack_index_emit_and_mutation_invariants() {
         winner: "euler_sam",
         ms: 0.1,
     };
-    for fmt in [PackFormat::Rust, PackFormat::C, PackFormat::Ts, PackFormat::Json] {
+    for fmt in [
+        PackFormat::Rust,
+        PackFormat::C,
+        PackFormat::Ts,
+        PackFormat::Js,
+        PackFormat::Json,
+    ] {
         let out = emit_packed(fmt, "VOCAB", &pool, &idx, &meta).expect("emit failed");
         assert!(!out.is_empty());
     }
+
+    // PackFormat::parse coverage
+    assert_eq!(PackFormat::parse("rust"), Ok(PackFormat::Rust));
+    assert_eq!(PackFormat::parse("rs"), Ok(PackFormat::Rust));
+    assert_eq!(PackFormat::parse("c"), Ok(PackFormat::C));
+    assert_eq!(PackFormat::parse("h"), Ok(PackFormat::C));
+    assert_eq!(PackFormat::parse("ts"), Ok(PackFormat::Ts));
+    assert_eq!(PackFormat::parse("typescript"), Ok(PackFormat::Ts));
+    assert_eq!(PackFormat::parse("js"), Ok(PackFormat::Js));
+    assert_eq!(PackFormat::parse("javascript"), Ok(PackFormat::Js));
+    assert_eq!(PackFormat::parse("json"), Ok(PackFormat::Json));
+    assert!(PackFormat::parse("python").is_err());
+
+    // u16 length boundary: 65535 accepted, 65536 rejected; empty set & containment error
+    let ok_max = vec![vec![b'a'; u16::MAX as usize]];
+    let idx_max = build_packed_index(&ok_max[0], &ok_max).expect("65535 len must succeed");
+    assert_eq!(idx_max, vec![(0, u16::MAX)]);
+    let too_long = vec![vec![b'a'; u16::MAX as usize + 1]];
+    assert!(build_packed_index(&too_long[0], &too_long).is_err());
+    assert!(build_packed_index(b"", &[]).unwrap().is_empty());
+    assert!(build_packed_index(b"abc", &[b"xyz".to_vec()]).is_err());
 
     // 2. 100 random variable-length ASCII collections with duplicates & substrings
     let mut rng = Rng::new(0x5A17_9AC0);
@@ -1326,4 +1353,621 @@ fn pack_index_emit_and_mutation_invariants() {
         mut_sup[0] ^= 0x01;
         assert!(verify_packed_index(&mut_sup, &reads, &p_idx).is_err());
     }
+}
+
+fn run_scs_certify(args: &[&str], stdin_bytes: &[u8]) -> std::process::Output {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let bin = env!("CARGO_BIN_EXE_scs-certify");
+    let mut child = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn scs-certify");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(stdin_bytes)
+        .expect("failed to write stdin");
+    child.wait_with_output().expect("failed to wait on scs-certify")
+}
+
+fn make_temp_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "scs_certify_test_{}_{}_{}",
+        tag,
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn tool_exists(name: &str) -> bool {
+    std::process::Command::new(name)
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok()
+}
+
+#[test]
+fn pack_non_ascii_utf8_roundtrip_all_targets() {
+    use std::process::Command;
+    let dir = make_temp_dir("utf8");
+    let items = ["é", "naïve", "日本語", "a\u{2028}b", "😀", "x😀y"];
+    let input = format!("{}\n", items.join("\n"));
+
+    // 1. Rust: zero-relocation static array + exact UTF-8 round-trip under -D warnings
+    let out_rs = run_scs_certify(&["--pack", "rust", "--prefix", "uni"], input.as_bytes());
+    assert!(out_rs.status.success(), "stderr: {}", String::from_utf8_lossy(&out_rs.stderr));
+    let rs_src = String::from_utf8(out_rs.stdout).unwrap();
+    assert!(rs_src.contains("pub static UNI_POOL: [u8; "), "expected [u8; N] array");
+    assert!(!rs_src.contains("pub static UNI_POOL: &[u8; "), "must not emit pointer relocation");
+    assert!(rs_src.contains("pub fn uni_get(i: usize) -> &'static str"));
+    if tool_exists("rustc") {
+        let mut harness = rs_src.clone();
+        harness.push_str(
+            r#"
+fn main() {
+    let expected = ["é", "naïve", "日本語", "a\u{2028}b", "😀", "x😀y"];
+    assert_eq!(UNI_COUNT, expected.len());
+    for (i, &want) in expected.iter().enumerate() {
+        assert_eq!(uni_get(i), want, "mismatch at {}", i);
+        assert_eq!(uni_get_bytes(i), want.as_bytes());
+    }
+}
+"#,
+        );
+        let rs_file = dir.join("uni_test.rs");
+        let rs_bin = dir.join("uni_test_bin");
+        std::fs::write(&rs_file, &harness).unwrap();
+        let comp = Command::new("rustc")
+            .args(["-D", "warnings", "-o"])
+            .arg(&rs_bin)
+            .arg(&rs_file)
+            .output()
+            .unwrap();
+        assert!(comp.status.success(), "rustc failed: {}", String::from_utf8_lossy(&comp.stderr));
+        let run = Command::new(&rs_bin).output().unwrap();
+        assert!(run.status.success(), "uni_test_bin failed: {}", String::from_utf8_lossy(&run.stderr));
+    }
+
+    // 2. C: header guard allows double #include under -std=c99 -Wall -Wextra -Werror
+    let out_c = run_scs_certify(&["--pack", "c", "--prefix", "uni"], input.as_bytes());
+    assert!(out_c.status.success());
+    let c_hdr = String::from_utf8(out_c.stdout).unwrap();
+    assert!(c_hdr.contains("#ifndef UNI_PACK_H\n#define UNI_PACK_H"));
+    assert!(c_hdr.contains("#endif /* UNI_PACK_H */"));
+    if tool_exists("cc") {
+        let h_file = dir.join("uni_pack.h");
+        let c_file = dir.join("uni_main.c");
+        let c_bin = dir.join("uni_c_bin");
+        std::fs::write(&h_file, &c_hdr).unwrap();
+        let c_main = r#"
+#include "uni_pack.h"
+#include "uni_pack.h"
+#include <string.h>
+#include <stdio.h>
+int main(void) {
+    const char *exp[6] = { "\xc3\xa9", "na\xc3\xafve", "\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e", "a\xe2\x80\xa8\x62", "\xf0\x9f\x98\x80", "x\xf0\x9f\x98\x80y" };
+    if (UNI_COUNT != 6u) return 1;
+    for (size_t i = 0; i < 6; i++) {
+        size_t len = 0;
+        const char *p = uni_get(i, &len);
+        if (len != strlen(exp[i]) || memcmp(p, exp[i], len) != 0) {
+            fprintf(stderr, "mismatch at %zu\n", i);
+            return 2;
+        }
+    }
+    return 0;
+}
+"#;
+        std::fs::write(&c_file, c_main).unwrap();
+        let comp = Command::new("cc")
+            .args(["-std=c99", "-Wall", "-Wextra", "-Werror", "-I"])
+            .arg(&dir)
+            .arg(&c_file)
+            .arg("-o")
+            .arg(&c_bin)
+            .output()
+            .unwrap();
+        assert!(comp.status.success(), "cc failed: {}", String::from_utf8_lossy(&comp.stderr));
+        let run = Command::new(&c_bin).output().unwrap();
+        assert!(run.status.success(), "uni_c_bin failed: {}", String::from_utf8_lossy(&run.stderr));
+    }
+
+    // 3. JS: pure valid JS (zero TS annotations), executes cleanly in node, 100% Unicode round-trip
+    let out_js = run_scs_certify(&["--pack", "js", "--prefix", "uni"], input.as_bytes());
+    assert!(out_js.status.success());
+    let js_src = String::from_utf8(out_js.stdout).unwrap();
+    assert!(!js_src.contains(": string"));
+    assert!(!js_src.contains(": number"));
+    assert!(!js_src.contains("\\u00c3"), "must not mojibake UTF-8 bytes");
+    if tool_exists("node") {
+        let js_mod = dir.join("uni_pack.mjs");
+        let js_drv = dir.join("uni_driver.mjs");
+        std::fs::write(&js_mod, &js_src).unwrap();
+        std::fs::write(
+            &js_drv,
+            r#"
+import { UNI_COUNT, uniGet } from './uni_pack.mjs';
+const expected = ["é", "naïve", "日本語", "a\u2028b", "😀", "x😀y"];
+if (UNI_COUNT !== expected.length) process.exit(1);
+for (let i = 0; i < expected.length; i++) {
+  if (uniGet(i) !== expected[i]) {
+    console.error("mismatch", i, JSON.stringify(uniGet(i)), JSON.stringify(expected[i]));
+    process.exit(2);
+  }
+}
+"#,
+        )
+        .unwrap();
+        let run = Command::new("node").arg(&js_drv).output().unwrap();
+        assert!(run.status.success(), "node js failed: {}", String::from_utf8_lossy(&run.stderr));
+    }
+
+    // 4. TS: valid UTF-16 indices & clean TypeScript types (no mojibake)
+    let out_ts = run_scs_certify(&["--pack", "ts", "--prefix", "uni"], input.as_bytes());
+    assert!(out_ts.status.success());
+    let ts_src = String::from_utf8(out_ts.stdout).unwrap();
+    assert!(ts_src.contains("export const UNI_POOL: string = "));
+    assert!(ts_src.contains("export function uniGet(i: number): string"));
+    assert!(!ts_src.contains("\\u00c3"), "must not mojibake UTF-8 bytes");
+    if tool_exists("node") {
+        let ts_mod = dir.join("uni_pack.ts");
+        let ts_drv = dir.join("uni_ts_driver.mjs");
+        std::fs::write(&ts_mod, &ts_src).unwrap();
+        std::fs::write(
+            &ts_drv,
+            r#"
+import { UNI_COUNT, uniGet } from './uni_pack.ts';
+const expected = ["é", "naïve", "日本語", "a\u2028b", "😀", "x😀y"];
+if (UNI_COUNT !== expected.length) process.exit(1);
+for (let i = 0; i < expected.length; i++) {
+  if (uniGet(i) !== expected[i]) {
+    console.error("ts mismatch", i, JSON.stringify(uniGet(i)), JSON.stringify(expected[i]));
+    process.exit(2);
+  }
+}
+"#,
+        )
+        .unwrap();
+        let run = Command::new("node")
+            .arg("--experimental-strip-types")
+            .arg(&ts_drv)
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "node ts failed: {}", String::from_utf8_lossy(&run.stderr));
+    }
+
+    // 5. JSON: valid UTF-8 string pool, exact pool_bytes, byte & UTF-16 round-trip
+    let out_json = run_scs_certify(&["--pack", "json"], input.as_bytes());
+    assert!(out_json.status.success());
+    let json_src = String::from_utf8(out_json.stdout).unwrap();
+    assert!(!json_src.contains("\\u00c3"), "JSON must not mojibake UTF-8 bytes");
+    if tool_exists("python3") {
+        let py = Command::new("python3")
+            .args([
+                "-c",
+                r#"
+import json, sys
+d = json.loads(sys.argv[1])
+expected = ["é", "naïve", "日本語", "a\u2028b", "😀", "x😀y"]
+assert d["encoding"] == "utf-8", d["encoding"]
+raw = d["pool"].encode("utf-8")
+assert len(raw) == d["pool_bytes"], (len(raw), d["pool_bytes"])
+got = [raw[o:o+l].decode("utf-8") for o, l in d["index"]]
+assert got == expected, (got, expected)
+u16 = d["pool"].encode("utf-16-le")
+assert len(u16) // 2 == d["pool_utf16_len"]
+got16 = [u16[2*o:2*(o+l)].decode("utf-16-le") for o, l in d["index_utf16"]]
+assert got16 == expected, (got16, expected)
+"#,
+                &json_src,
+            ])
+            .output()
+            .unwrap();
+        assert!(py.status.success(), "python json check failed: {}", String::from_utf8_lossy(&py.stderr));
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pack_non_utf8_slice_ub_prevented_and_binary_fallback() {
+    use std::process::Command;
+    let dir = make_temp_dir("ub");
+    // "éa\n" has bytes [0xc3, 0xa9, 0x61]; 2-mers are [0xa9, 0x61] (invalid UTF-8!) and [0xc3, 0xa9]
+    let input = "éa\n".as_bytes();
+
+    // Rust must emit &'static [u8] and ZERO from_utf8_unchecked
+    let out_rs = run_scs_certify(&["--kmers", "2", "--pack", "rust", "--prefix", "ub"], input);
+    assert!(out_rs.status.success(), "stderr: {}", String::from_utf8_lossy(&out_rs.stderr));
+    let rs_src = String::from_utf8(out_rs.stdout).unwrap();
+    assert!(!rs_src.contains("from_utf8_unchecked"), "must not emit UB from_utf8_unchecked");
+    assert!(rs_src.contains("pub fn ub_get(i: usize) -> &'static [u8]"));
+    if tool_exists("rustc") {
+        let mut harness = rs_src.clone();
+        harness.push_str(
+            r#"
+fn main() {
+    assert_eq!(UB_COUNT, 2);
+    assert_eq!(ub_get(0), &[0xa9u8, 0x61u8]);
+    assert_eq!(ub_get(1), &[0xc3u8, 0xa9u8]);
+}
+"#,
+        );
+        let rs_file = dir.join("ub_test.rs");
+        let rs_bin = dir.join("ub_bin");
+        std::fs::write(&rs_file, &harness).unwrap();
+        let comp = Command::new("rustc")
+            .args(["-D", "warnings", "-o"])
+            .arg(&rs_bin)
+            .arg(&rs_file)
+            .output()
+            .unwrap();
+        assert!(comp.status.success(), "rustc failed: {}", String::from_utf8_lossy(&comp.stderr));
+        assert!(Command::new(&rs_bin).status().unwrap().success());
+    }
+
+    // JS must emit Uint8Array byte pool and round-trip exact bytes in node
+    let out_js = run_scs_certify(&["--kmers", "2", "--pack", "js", "--prefix", "ub"], input);
+    assert!(out_js.status.success());
+    let js_src = String::from_utf8(out_js.stdout).unwrap();
+    assert!(js_src.contains("new Uint8Array(["));
+    assert!(js_src.contains(".subarray("));
+    if tool_exists("node") {
+        let js_mod = dir.join("ub_pack.mjs");
+        let js_drv = dir.join("ub_drv.mjs");
+        std::fs::write(&js_mod, &js_src).unwrap();
+        std::fs::write(
+            &js_drv,
+            r#"
+import { ubGet } from './ub_pack.mjs';
+const a = Array.from(ubGet(0));
+const b = Array.from(ubGet(1));
+if (a.join(',') !== '169,97' || b.join(',') !== '195,169') process.exit(1);
+"#,
+        )
+        .unwrap();
+        let run = Command::new("node").arg(&js_drv).output().unwrap();
+        assert!(run.status.success(), "node ub failed: {}", String::from_utf8_lossy(&run.stderr));
+    }
+
+    // JSON must emit encoding="bytes" with pool_bytes_arr and round-trip exact bytes
+    let out_json = run_scs_certify(&["--kmers", "2", "--pack", "json"], input);
+    assert!(out_json.status.success());
+    let json_src = String::from_utf8(out_json.stdout).unwrap();
+    if tool_exists("python3") {
+        let py = Command::new("python3")
+            .args([
+                "-c",
+                r#"
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["encoding"] == "bytes"
+assert d["pool"] is None
+raw = bytes(d["pool_bytes_arr"])
+assert len(raw) == d["pool_bytes"]
+got = [raw[o:o+l] for o, l in d["index"]]
+assert got == [b"\xa9a", b"\xc3\xa9"], got
+"#,
+                &json_src,
+            ])
+            .output()
+            .unwrap();
+        assert!(py.status.success(), "python ub json failed: {}", String::from_utf8_lossy(&py.stderr));
+    }
+
+    // TS must also emit Uint8Array byte pool and round-trip exact bytes
+    let out_ts = run_scs_certify(&["--kmers", "2", "--pack", "ts", "--prefix", "ub"], input);
+    assert!(out_ts.status.success());
+    let ts_src = String::from_utf8(out_ts.stdout).unwrap();
+    assert!(ts_src.contains("export const UB_POOL: Uint8Array = new Uint8Array(["));
+    assert!(ts_src.contains("export function ubGet(i: number): Uint8Array"));
+    if tool_exists("node") {
+        let ts_mod = dir.join("ub_pack.ts");
+        let ts_drv = dir.join("ub_ts_drv.mjs");
+        std::fs::write(&ts_mod, &ts_src).unwrap();
+        std::fs::write(
+            &ts_drv,
+            r#"
+import { ubGet } from './ub_pack.ts';
+const a = Array.from(ubGet(0));
+const b = Array.from(ubGet(1));
+if (a.join(',') !== '169,97' || b.join(',') !== '195,169') process.exit(1);
+"#,
+        )
+        .unwrap();
+        let run = Command::new("node")
+            .arg("--experimental-strip-types")
+            .arg(&ts_drv)
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "node ts ub failed: {}", String::from_utf8_lossy(&run.stderr));
+    }
+
+    // Raw binary pool via library API (NUL, 0x80, 0xfe, 0xff) across all 5 formats
+    {
+        use scs2approx::pack::{build_packed_index, emit_packed, PackFormat, PackMeta};
+        let raw_reads = vec![vec![0x00u8, 0xff, 0x80], vec![0x80, 0xfe, 0x00]];
+        let pool = vec![0x00u8, 0xff, 0x80, 0xfe, 0x00];
+        let idx = build_packed_index(&pool, &raw_reads).unwrap();
+        let meta = PackMeta {
+            raw_bytes: 6,
+            n_req: 2,
+            lb: 5,
+            lb_source: "W_max",
+            gap_pct: 0.0,
+            winner: "test",
+            ms: 0.1,
+        };
+        let rs = emit_packed(PackFormat::Rust, "BIN", &pool, &idx, &meta).unwrap();
+        assert!(!rs.contains("from_utf8_unchecked") && rs.contains("pub fn bin_get(i: usize) -> &'static [u8]"));
+        let ch = emit_packed(PackFormat::C, "BIN", &pool, &idx, &meta).unwrap();
+        assert!(ch.contains("#ifndef BIN_PACK_H"));
+        let ts = emit_packed(PackFormat::Ts, "BIN", &pool, &idx, &meta).unwrap();
+        assert!(ts.contains("Uint8Array"));
+        let js = emit_packed(PackFormat::Js, "BIN", &pool, &idx, &meta).unwrap();
+        assert!(js.contains("new Uint8Array([0,255,128,254,0])"));
+        let js_json = emit_packed(PackFormat::Json, "BIN", &pool, &idx, &meta).unwrap();
+        assert!(js_json.contains("\"encoding\":\"bytes\"") && js_json.contains("\"pool_bytes_arr\":[0,255,128,254,0]"));
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pack_prefix_strict_warnings_and_meta_sanitization() {
+    use scs2approx::pack::{build_packed_index, emit_packed, PackFormat, PackMeta};
+    use std::process::Command;
+
+    let dir = make_temp_dir("prefix");
+    if tool_exists("rustc") {
+        for pref in ["A__B", "V_", "_"] {
+            let out = run_scs_certify(&["--pack", "rust", "--prefix", pref], b"alpha\nbeta\n");
+            assert!(out.status.success());
+            let rs_file = dir.join(format!("p_{}.rs", pref));
+            let rlib = dir.join(format!("lib_p_{}.rlib", pref));
+            std::fs::write(&rs_file, &out.stdout).unwrap();
+            let comp = Command::new("rustc")
+                .args(["--crate-type", "lib", "-D", "warnings", "-o"])
+                .arg(&rlib)
+                .arg(&rs_file)
+                .output()
+                .unwrap();
+            assert!(
+                comp.status.success(),
+                "rustc -D warnings failed for prefix {}: {}",
+                pref,
+                String::from_utf8_lossy(&comp.stderr)
+            );
+        }
+    }
+
+    // F10: untrusted PackMeta fields cannot break JSON or inject Rust/C code
+    let reads = vec![b"abc".to_vec(), b"bcd".to_vec()];
+    let pool = b"abcd";
+    let idx = build_packed_index(pool, &reads).unwrap();
+    let bad_meta = PackMeta {
+        raw_bytes: 6,
+        n_req: 2,
+        lb: 4,
+        lb_source: "x\"\n*/pub const EVIL: u8 = 1;",
+        gap_pct: f64::NAN,
+        winner: "w\"\\n",
+        ms: f64::INFINITY,
+    };
+    let j = emit_packed(PackFormat::Json, "SAFE", pool, &idx, &bad_meta).unwrap();
+    if tool_exists("python3") {
+        let py = Command::new("python3")
+            .args(["-c", "import json, sys; d=json.loads(sys.argv[1]); assert d['lb']==4", &j])
+            .output()
+            .unwrap();
+        assert!(py.status.success(), "sanitized JSON invalid: {}", j);
+    }
+    let rs = emit_packed(PackFormat::Rust, "SAFE", pool, &idx, &bad_meta).unwrap();
+    assert!(!rs.contains("\npub const EVIL"));
+    let ch = emit_packed(PackFormat::C, "SAFE", pool, &idx, &bad_meta).unwrap();
+    assert!(!ch.contains("*/pub const EVIL"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pack_kmers_acgt_fasta_honors_pack() {
+    use std::process::Command;
+    let dir = make_temp_dir("dna_pack");
+    let fa_path = dir.join("dna.fa");
+    let out_rs = dir.join("dna_pack.rs");
+    std::fs::write(&fa_path, ">s1\nTACGTACG\n").unwrap();
+
+    let out = run_scs_certify(
+        &[
+            "--pack",
+            "rust",
+            "--kmers",
+            "5",
+            "--acgt",
+            "--fasta",
+            "--prefix",
+            "dna",
+            "--out",
+            out_rs.to_str().unwrap(),
+            fa_path.to_str().unwrap(),
+        ],
+        b"",
+    );
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let emitted = std::fs::read_to_string(&out_rs).expect("dna_pack.rs missing");
+    assert!(emitted.contains("pub static DNA_POOL: [u8; "), "expected Rust code, got: {}", emitted);
+    assert!(emitted.contains("pub fn dna_get("));
+    assert!(!emitted.trim().eq("TACGTACG"), "must not silently write raw DNA");
+
+    if tool_exists("rustc") {
+        let mut harness = emitted;
+        harness.push_str(
+            r#"
+fn main() {
+    let want = ["ACGTA", "CGTAC", "GTACG", "TACGT"];
+    assert_eq!(DNA_COUNT, want.len());
+    for (i, &w) in want.iter().enumerate() {
+        assert_eq!(dna_get(i), w);
+    }
+}
+"#,
+        );
+        let rs_file = dir.join("dna_harness.rs");
+        let bin = dir.join("dna_bin");
+        std::fs::write(&rs_file, &harness).unwrap();
+        let comp = Command::new("rustc")
+            .args(["-D", "warnings", "-o"])
+            .arg(&bin)
+            .arg(&rs_file)
+            .output()
+            .unwrap();
+        assert!(comp.status.success(), "rustc failed: {}", String::from_utf8_lossy(&comp.stderr));
+        assert!(Command::new(&bin).status().unwrap().success());
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pack_preserves_blank_lines_and_keeps_default_cli_behavior() {
+    use std::process::Command;
+
+    // --pack json preserves blank line at index 1
+    let out = run_scs_certify(&["--pack", "json"], b"foo\n\nbar\n");
+    assert!(out.status.success());
+    let json_src = String::from_utf8(out.stdout).unwrap();
+    assert!(json_src.contains("\"n_raw\":3"), "expected n_raw:3 in {}", json_src);
+    if tool_exists("python3") {
+        let py = Command::new("python3")
+            .args([
+                "-c",
+                r#"
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["n_raw"] == 3 and d["n_req"] == 2
+raw = d["pool"].encode("utf-8")
+got = [raw[o:o+l].decode("utf-8") for o, l in d["index"]]
+assert got == ["foo", "", "bar"], got
+"#,
+                &json_src,
+            ])
+            .output()
+            .unwrap();
+        assert!(py.status.success(), "blank line check failed: {}", String::from_utf8_lossy(&py.stderr));
+    }
+
+    // All-blank input in --pack json
+    let out_empty = run_scs_certify(&["--pack", "json"], b"\n\n");
+    assert!(out_empty.status.success());
+    let empty_json = String::from_utf8(out_empty.stdout).unwrap();
+    assert!(empty_json.contains("\"n_raw\":2") && empty_json.contains("\"index\":[[0,0],[0,0]]"));
+
+    // Non---pack CLI still filters blank lines
+    let out_default = run_scs_certify(&["--json"], b"foo\n\nbar\n");
+    assert!(out_default.status.success());
+    let def_json = String::from_utf8(out_default.stdout).unwrap();
+    assert!(def_json.contains("\"n_raw\":2"), "non-pack CLI should still filter blank lines: {}", def_json);
+}
+
+#[test]
+fn pack_index_linear_time_nested_patterns() {
+    use scs2approx::pack::{build_packed_index, verify_packed_index};
+    use std::time::Instant;
+
+    let mut reads: Vec<Vec<u8>> = Vec::with_capacity(1200);
+    for k in 1..=1000usize {
+        reads.push(vec![b'a'; k]);
+    }
+    let prefix_a = vec![b'a'; 1000];
+    let mut pool = Vec::with_capacity(200 * 1005);
+    for i in 0..200usize {
+        let mut s = prefix_a.clone();
+        s.extend_from_slice(format!("b{:03}c", i).as_bytes());
+        pool.extend_from_slice(&s);
+        reads.push(s);
+    }
+
+    let t0 = Instant::now();
+    let idx = build_packed_index(&pool, &reads).expect("nested pack index failed");
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    verify_packed_index(&pool, &reads, &idx).expect("nested verify failed");
+    for k in 1..=1000usize {
+        assert_eq!(idx[k - 1], (0, k as u16), "first occurrence of a^{} must be 0", k);
+    }
+    assert!(
+        elapsed_ms < 1000.0,
+        "build_packed_index took {:.1} ms (expected linear time)",
+        elapsed_ms
+    );
+}
+
+#[test]
+fn escalation_skip_triggers_above_200_and_respects_exact_flag() {
+    // Construct > 400 non-ACGT strings that fit easily in FULL_TRIE_BUDGET (sum l(l+1)/2 << 2.5M)
+    // and leave a 1-byte gap after compact fast-path when --no-multicut is used:
+    //   - 400 disjoint 3-char tokens over digits/letters (not ACGT)
+    //   - plus the 6-string local-search trap (or 1-byte gap gadget)
+    // First include a 1-byte gap gadget where W_sam < OPT by 1 byte, plus 405 disjoint 4-byte strings.
+    // Gadget: ["01110", "10110", "11010", "11100"]? Let's use the known 6-string trap scaled so
+    // compact+no-multicut has gap > 0, or a 1-byte gap gadget:
+    // Specifically: 405 unique 4-byte strings "k000".."k404" (pairwise overlap 0, est_sub = 405*10 = 4050)
+    // plus 4 strings ["xyza", "zabc", "bcxy", "abcy"] where W_sam = 12? Let's check with a small gadget:
+    // ["abca", "bcab", "cabc"] -> optimal is "abcabc" (len 6), W_sam = 6.
+    // Use ["01111110", "10111110", "111110111111111111", "111111011111111111",
+    //      "1111111111011111", "1111111111101111"] (6 strings, OPT=27) -> euler_sam hits 27.
+    // Instead, use a classic 1-byte W_max < OPT instance:
+    //   ["p1234", "p2345", "p3451", "p4512", "p5123"] -> cyclic symmetry gives W_sam < OPT!
+    // Wait: let's add 5 strings ["abxcd", "cdyef", "efzab", "xcdye", "yzabx"] -> even simpler,
+    // use 405 strings ["m000".."m404"] plus the DualStair(M=3) strings ["0001","0010","0100","1000",...]
+    // or a 1-byte gap cycle: ["ab12", "12cd", "cd34", "34ab"] (4 strings, open OPT = 10, W_sam = 8 -> gap 2!).
+    // Wait: with 405 disjoint 4-byte strings (lb >= 1620), gap <= 2 satisfies `gap <= 2` AND `gap * 2000 < lb`?
+    // Yes! `gap <= 2` is true for gap = 1 or 2!
+    let mut lines: Vec<String> = Vec::with_capacity(410);
+    // 4-cycle over disjoint 2-char bridges: ["ab12", "12cd", "cd34", "34ab"]
+    // W_sam = 8 (balanced cycle of length 8), open SCS OPT = 10 (needs +2 to break cycle),
+    // Wait: LB_Rauzy also gives +1? Let's verify exact gap!
+    lines.push("ab12".into());
+    lines.push("12cd".into());
+    lines.push("cd34".into());
+    lines.push("34ab".into());
+    for i in 0..405usize {
+        // Unique tokens using letters/digits that have zero overlap with each other or the cycle
+        lines.push(format!("q{:03}z", i));
+    }
+    let input = format!("{}\n", lines.join("\n"));
+
+    // Without --exact: n_req = 409 > 200 and gap <= 2 -> tiny_gap_skip triggers -> compact_fast_path
+    let out_fast = run_scs_certify(&["--no-multicut", "--json"], input.as_bytes());
+    assert!(out_fast.status.success(), "stderr: {}", String::from_utf8_lossy(&out_fast.stderr));
+    let j_fast = String::from_utf8(out_fast.stdout).unwrap();
+    assert!(
+        j_fast.contains("\"mode\":\"compact_fast_path\""),
+        "expected tiny_gap_skip without --exact, got: {}",
+        j_fast
+    );
+    assert!(j_fast.contains("\"len_2a\":null"), "expected len_2a=null when skipped: {}", j_fast);
+
+    // With --exact: tiny_gap_skip MUST NOT fire -> escalates to full_2approx_escalated!
+    let out_exact = run_scs_certify(&["--exact", "--no-multicut", "--json"], input.as_bytes());
+    assert!(out_exact.status.success(), "stderr: {}", String::from_utf8_lossy(&out_exact.stderr));
+    let j_exact = String::from_utf8(out_exact.stdout).unwrap();
+    assert!(
+        j_exact.contains("\"mode\":\"full_2approx_escalated\""),
+        "expected --exact to disable escalation skip, got: {}",
+        j_exact
+    );
+    assert!(!j_exact.contains("\"len_2a\":null"), "expected full_2approx_escalated to run 2a: {}", j_exact);
 }
