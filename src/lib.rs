@@ -46,6 +46,7 @@ pub mod kmer_rc;
 pub mod linear;
 pub mod milp;
 pub mod multicut;
+pub mod pack;
 pub mod rauzy;
 pub mod rng;
 pub mod sam;

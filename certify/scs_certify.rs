@@ -33,6 +33,7 @@ use scs2approx::improve::{
 use scs2approx::kmer::{detect_acgt_kmer_len, solve_kmer_dbg, solve_kmer_dbg_from_seqs};
 use scs2approx::linear::{preprocess_linear, solve_greedy_candidates, verify_all_contained_linear};
 use scs2approx::multicut::solve_m0_multicut_preprocessed;
+use scs2approx::pack::{build_packed_index, emit_packed, validate_prefix, verify_packed_index, PackFormat, PackMeta};
 use scs2approx::rauzy::compute_lb_rauzy;
 use scs2approx::sam::{build_sam_model, SubstringComplexity};
 use scs2approx::solver::solve_scs_2approx;
@@ -589,10 +590,14 @@ fn certify_reads(
 
     // Stage 6b: Escalate to full-trie exact 2-approx + W_max + W_comp ONLY if a gap still remains
     // and the instance fits within the full-trie budget. Skip full-trie escalation on medium/large
-    // ACGT k-mer sets (n_req > 200) where `euler_dbg` + `O(L)` SAM period rule (`W_max`) +
-    // `LB_Rauzy` + `M0-MultiCut` + `AP_open` already ran (avoids O(L^2) trie overhead chasing tiny gaps).
-    let skip_kmer_full_trie = is_acgt_kmer_set && req.len() > 200;
-    if best_s.len() > lb && allow_full_trie && len_2a.is_none() && !skip_kmer_full_trie {
+    // inputs (n_req > 200) when either (a) the input is an ACGT k-mer set (already covered by
+    // euler_dbg + SAM period + M0), or (b) compact fast-path already closed the gap to <= 2 bytes
+    // or < 0.05% (avoids ~40x O(L^2) trie overhead chasing 1-byte gaps on ASCII string tables).
+    let tiny_gap_skip = req.len() > 200
+        && lb > 0
+        && (best_s.len() - lb <= 2 || (best_s.len() - lb) * 2000 < lb);
+    let skip_full_trie = (is_acgt_kmer_set && req.len() > 200) || tiny_gap_skip;
+    if best_s.len() > lb && allow_full_trie && len_2a.is_none() && !skip_full_trie {
         let res = solve_scs_2approx(&req);
         mode = "full_2approx_escalated";
         v_or_sam_size = res.v_size;
@@ -821,10 +826,30 @@ fn self_test() {
         scs2approx::kmer_rc::MaskMode::MinOnes,
     )
     .is_err());
+    // Zero-copy `(offset, len)` string-table packer (`--pack`) self-test + 1-byte mutation negative control.
+    let pack_idx = build_packed_index(&c.superstring, &reads).expect("pack index build failed");
+    assert_eq!(pack_idx.len(), reads.len());
+    let mut bad_pool = c.superstring.clone();
+    let mid = bad_pool.len() / 2;
+    bad_pool[mid] ^= 0x01;
+    assert!(verify_packed_index(&bad_pool, &reads, &pack_idx).is_err());
+    let pack_meta = PackMeta {
+        raw_bytes: reads.iter().map(|s| s.len()).sum(),
+        n_req: c.n_req,
+        lb: c.lb,
+        lb_source: c.lb_source,
+        gap_pct: 0.0,
+        winner: c.winner,
+        ms: c.ms,
+    };
+    let rs_emit = emit_packed(PackFormat::Rust, "TEST", &c.superstring, &pack_idx, &pack_meta)
+        .expect("rust pack emit failed");
+    assert!(rs_emit.contains("TEST_POOL") && rs_emit.contains("test_get"));
+
     assert!(verify_exact(&c.superstring, &reads, c.w, c.lb + 1, c.len_2a).is_err());
     assert!(verify_exact(&c.superstring[..c.superstring.len() - 1], &reads, c.w, c.lb, c.len_2a).is_err());
     eprintln!(
-        "[scs-certify SELF-TEST PASS] full OPT={}, compact SAM LB={}, DualStair LB_Rauzy={} (> W_max={}), U5(20) compact={}, exact BnB trap=27 ({} nodes, {:.2}ms), Cyclic=8, DNA-RC=12, Cyclic-RC=8, delta_sup={}, Masked-RC={}/{}, streaming 2-bit OK, negative controls rejected.",
+        "[scs-certify SELF-TEST PASS] full OPT={}, compact SAM LB={}, DualStair LB_Rauzy={} (> W_max={}), U5(20) compact={}, exact BnB trap=27 ({} nodes, {:.2}ms), Cyclic=8, DNA-RC=12, Cyclic-RC=8, delta_sup={}, Masked-RC={}/{}, pack OK, streaming 2-bit OK, negative controls rejected.",
         opt, c_sam.lb, c_dual.lb_rauzy, dual_w_max, c_u5.superstring.len(), c_exact.bnb_nodes, c_exact.bnb_ms, delta_s.delta_sup, krc.superstring.len(), krc.w_sam_rc
     );
 }
@@ -914,6 +939,8 @@ fn main() {
     let mut out_fasta_path: Option<String> = None;
     let mut out_masked_path: Option<String> = None;
     let mut mask_mode = scs2approx::kmer_rc::MaskMode::MinOnes;
+    let mut pack_fmt: Option<PackFormat> = None;
+    let mut pack_prefix = String::from("PACKED");
 
     let mut idx = 0usize;
     while idx < args.len() {
@@ -989,8 +1016,31 @@ fn main() {
                     }
                 };
             }
+            "--pack" => {
+                idx += 1;
+                if idx >= args.len() {
+                    eprintln!("Missing format (rust|c|ts|json) after --pack");
+                    process::exit(2);
+                }
+                pack_fmt = Some(PackFormat::parse(&args[idx]).unwrap_or_else(|e| {
+                    eprintln!("{}", e);
+                    process::exit(2);
+                }));
+            }
+            "--prefix" => {
+                idx += 1;
+                if idx >= args.len() {
+                    eprintln!("Missing identifier after --prefix");
+                    process::exit(2);
+                }
+                if let Err(e) = validate_prefix(&args[idx]) {
+                    eprintln!("{}", e);
+                    process::exit(2);
+                }
+                pack_prefix = args[idx].clone();
+            }
             "-h" | "--help" => {
-                eprintln!("Usage: scs-certify [--cyclic] [--rc] [--exact] [--compact] [--delta] [--fasta|--fastq] [--kmers <k>] [--acgt] [--json] [--out <file>] [--out-fasta <file>] [--out-masked <file>] [--mask-mode min|max] [--no-greedy] [--no-multicut] [--self-test] [file]");
+                eprintln!("Usage: scs-certify [--cyclic] [--rc] [--exact] [--compact] [--delta] [--pack rust|c|ts|json] [--prefix <NAME>] [--fasta|--fastq] [--kmers <k>] [--acgt] [--json] [--out <file>] [--out-fasta <file>] [--out-masked <file>] [--mask-mode min|max] [--no-greedy] [--no-multicut] [--self-test] [file]");
                 return;
             }
             _ if a.starts_with('-') => {
@@ -1000,6 +1050,14 @@ fn main() {
             _ => input_path = Some(a.clone()),
         }
         idx += 1;
+    }
+
+    if pack_fmt.is_some() && (use_cyclic || use_rc) {
+        eprintln!("--pack requires open unidirectional SCS (cannot combine with --cyclic or --rc)");
+        process::exit(2);
+    }
+    if pack_fmt.is_some() && !use_exact {
+        force_compact = true;
     }
 
     let raw = match input_path {
@@ -1530,6 +1588,55 @@ fn main() {
         let g2 = gcd_u128(diff, lb);
         (len / g1, lb / g1, diff / g2, lb / g2, 100.0 * (diff as f64) / (lb as f64))
     };
+
+    if let Some(pfmt) = pack_fmt {
+        let raw_bytes: usize = reads.iter().map(|s| s.len()).sum();
+        let pack_index = build_packed_index(&cert.superstring, &reads).unwrap_or_else(|e| {
+            eprintln!("PACK INDEX FAILED: {}", e);
+            process::exit(1);
+        });
+        let pmeta = PackMeta {
+            raw_bytes,
+            n_req: cert.n_req,
+            lb: cert.lb,
+            lb_source: cert.lb_source,
+            gap_pct,
+            winner: cert.winner,
+            ms: cert.ms,
+        };
+        let emitted = emit_packed(pfmt, &pack_prefix, &cert.superstring, &pack_index, &pmeta)
+            .unwrap_or_else(|e| {
+                eprintln!("PACK EMIT FAILED: {}", e);
+                process::exit(1);
+            });
+        if let Some(ref p) = out_path {
+            fs::write(p, &emitted).unwrap_or_else(|e| {
+                eprintln!("Failed to write {}: {}", p, e);
+                process::exit(1);
+            });
+        } else {
+            print!("{}", emitted);
+        }
+        let sav_pct = if raw_bytes == 0 {
+            0.0
+        } else {
+            (1.0 - (cert.superstring.len() as f64) / (raw_bytes as f64)) * 100.0
+        };
+        eprintln!(
+            "packed:       {} strings (n_req={}), {} B -> {} B (-{:.2}%), LB={} ({}, gap={:.4}%), winner={}, time={:.2} ms, round-trip 100% verified.",
+            reads.len(),
+            cert.n_req,
+            raw_bytes,
+            cert.superstring.len(),
+            sav_pct,
+            cert.lb,
+            cert.lb_source,
+            gap_pct,
+            cert.winner,
+            cert.ms
+        );
+        return;
+    }
 
     if let Some(ref p) = out_path {
         fs::write(p, &cert.superstring).unwrap_or_else(|e| {

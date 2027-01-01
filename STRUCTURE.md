@@ -17,6 +17,7 @@ src/                      the library (no dependencies)
   linear.rs                 O(L) Aho-Corasick preprocessing, linear Greedy, and O(L + |T|) verifier
   rauzy.rs                  O(N alpha(n)) exact LB_Rauzy via SA-IS + LCP + DSU, and O(N + nnz) APSP
   multicut.rs               M_0 Multi-Cut cycle opening + dual-verified AP_open lower bound
+  pack.rs                   O(L) zero-copy (offset, len) string-table packer & Rust/C/TS/JSON codegen (--pack)
   milp.rs                   pure-Rust exact i128-dual-certified Sparse Branch-and-Cut MILP (Open, Cyclic, RC, Cyclic-RC)
   bnb.rs                    pure-Rust exact integer Carpaneto-Toth ATSP Branch-and-Bound
   variants.rs               certified Cyclic (--cyclic), DNA-RC (--rc), and Circular DNA-RC (--cyclic --rc) pipelines

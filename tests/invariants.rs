@@ -1255,3 +1255,75 @@ fn sparse_or3opt_reaches_a_true_segment_swap_optimum() {
     }
     assert!(moved > 200);
 }
+
+#[test]
+fn pack_index_emit_and_mutation_invariants() {
+    use scs2approx::linear::{preprocess_linear, solve_greedy_linear};
+    use scs2approx::pack::{
+        build_packed_index, emit_packed, validate_prefix, verify_packed_index, PackFormat, PackMeta,
+    };
+
+    // 1. Special characters, duplicates, substrings, and empty string handling
+    let tricky: Vec<Vec<u8>> = [
+        "hello \"world\"",
+        "world",
+        "path\\to\\file",
+        "to\\file",
+        "hello \"world\"", // duplicate
+        "file_ext",
+        "",
+    ]
+    .iter()
+    .map(|s| s.as_bytes().to_vec())
+    .collect();
+    let non_empty: Vec<Vec<u8>> = tricky.iter().filter(|s| !s.is_empty()).cloned().collect();
+    let req = preprocess_linear(&non_empty);
+    let (pool, _) = solve_greedy_linear(&req);
+    let idx = build_packed_index(&pool, &tricky).expect("tricky pack index failed");
+    assert_eq!(idx.len(), tricky.len());
+    assert_eq!(idx[0], idx[4], "duplicates must share exact (off, len)");
+    assert_eq!(idx[6], (0, 0), "empty string maps to (0, 0)");
+    verify_packed_index(&pool, &tricky, &idx).expect("round-trip failed");
+
+    // Gate 2 negative controls: 1-byte mutation & bad prefix must fail loudly
+    let mut bad_pool = pool.clone();
+    bad_pool[idx[0].0 as usize + 1] ^= 0x01;
+    assert!(verify_packed_index(&bad_pool, &tricky, &idx).is_err());
+    assert!(validate_prefix("123bad").is_err());
+    assert!(validate_prefix("bad-name").is_err());
+    assert!(validate_prefix("").is_err());
+    assert!(validate_prefix("GOOD_PREFIX_1").is_ok());
+
+    let meta = PackMeta {
+        raw_bytes: tricky.iter().map(|s| s.len()).sum(),
+        n_req: req.len(),
+        lb: pool.len(),
+        lb_source: "W_max",
+        gap_pct: 0.0,
+        winner: "euler_sam",
+        ms: 0.1,
+    };
+    for fmt in [PackFormat::Rust, PackFormat::C, PackFormat::Ts, PackFormat::Json] {
+        let out = emit_packed(fmt, "VOCAB", &pool, &idx, &meta).expect("emit failed");
+        assert!(!out.is_empty());
+    }
+
+    // 2. 100 random variable-length ASCII collections with duplicates & substrings
+    let mut rng = Rng::new(0x5A17_9AC0);
+    for _ in 0..100 {
+        let n = 3 + rng.gen_range(22);
+        let mut reads = Vec::with_capacity(n);
+        for _ in 0..n {
+            let l = 2 + rng.gen_range(10);
+            let s: Vec<u8> = (0..l).map(|_| b'a' + rng.gen_range(4) as u8).collect();
+            reads.push(s);
+        }
+        let req_r = preprocess_linear(&reads);
+        let (sup, _) = solve_greedy_linear(&req_r);
+        let p_idx = build_packed_index(&sup, &reads).expect("random pack failed");
+        verify_packed_index(&sup, &reads, &p_idx).expect("random verify failed");
+        let mut mut_sup = sup.clone();
+        mut_sup[0] ^= 0x01;
+        assert!(verify_packed_index(&mut_sup, &reads, &p_idx).is_err());
+    }
+}
