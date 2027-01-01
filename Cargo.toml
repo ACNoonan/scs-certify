@@ -2,13 +2,13 @@
 name = "scs-certify"
 version = "0.7.1"
 edition = "2021"
-description = "Certified Shortest Common Superstring (Open, Cyclic, DNA-RC, Circular DNA-RC, FMSI masked k-mers, SAM delta complexity, and zero-copy --pack codegen) with zero-dependency exact i128-certified Sparse MILP"
+description = "Shortest common superstring (SCS) solver that proves how close each answer is to optimal. Zero dependencies, with k-mer, circular and reverse-complement DNA modes."
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/ACNoonan/scs-certify"
 homepage = "https://github.com/ACNoonan/scs-certify"
-keywords = ["superstring", "scs", "algorithms", "suffix-array", "branch-and-bound"]
-categories = ["algorithms", "command-line-utilities"]
+keywords = ["superstring", "scs", "bioinformatics", "kmer", "string-compression"]
+categories = ["algorithms", "command-line-utilities", "science::bioinformatics"]
 default-run = "scs-certify"
 
 [lib]

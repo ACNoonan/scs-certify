@@ -55,6 +55,8 @@ tests/invariants.rs       cargo test (all bounds, solvers, verifiers, and negati
 tests/witnesses.rs        instance families with closed forms (tightness, local-search trap)
 figures/                  figures.rs draws the SVGs here from the RESULTS files
 docs/theory.md            statements and proofs the code relies on
+docs/results.md           every benchmark table, one section per claim (README has the summary)
+docs/implementation.md    the bounds, solvers and modules, in detail
 reproduce.sh              rebuilds every RESULTS file and runs scs-certify --self-test
 ```
 
