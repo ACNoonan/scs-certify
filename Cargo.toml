@@ -1,6 +1,6 @@
 [package]
 name = "scs-certify"
-version = "0.7.1"
+version = "0.7.2"
 edition = "2021"
 description = "Shortest common superstring (SCS) solver that proves how close each answer is to optimal. Zero dependencies, with k-mer, circular and reverse-complement DNA modes."
 license = "MIT"
