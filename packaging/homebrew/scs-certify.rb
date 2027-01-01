@@ -1,8 +1,8 @@
 class ScsCertify < Formula
-  desc "Certified Shortest Common Superstring solver (Open, Cyclic, DNA-RC, FMSI masks)"
+  desc "Certified Shortest Common Superstring solver (Open, Cyclic, DNA-RC, FMSI masks, --pack)"
   homepage "https://github.com/ACNoonan/scs-certify"
-  url "https://github.com/ACNoonan/scs-certify/archive/refs/tags/v0.6.0.tar.gz"
-  sha256 "198d5955e2f223bc473d5dc865a84ba9d2880d97bd35c3fab716d26b1b21517f"
+  url "https://github.com/ACNoonan/scs-certify/archive/refs/tags/v0.7.0.tar.gz"
+  sha256 "3abaf2d634e4c4ac4b931a338a3dd552fff3130a39ceb5b8dc250647575b5bad"
   license "MIT"
 
   depends_on "rust" => :build
