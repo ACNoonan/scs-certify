@@ -57,6 +57,7 @@ figures/                  figures.rs draws the SVGs here from the RESULTS files
 docs/theory.md            statements and proofs the code relies on
 docs/results.md           every benchmark table, one section per claim (README has the summary)
 docs/implementation.md    the bounds, solvers and modules, in detail
+.github/social-preview.png   the 1280x640 image for GitHub's social preview setting
 reproduce.sh              rebuilds every RESULTS file and runs scs-certify --self-test
 ```
 
