@@ -1,5 +1,5 @@
 {% set name = "scs-certify" %}
-{% set version = "0.7.0" %}
+{% set version = "0.7.1" %}
 
 package:
   name: {{ name|lower }}
@@ -7,7 +7,7 @@ package:
 
 source:
   url: https://github.com/ACNoonan/scs-certify/archive/refs/tags/v{{ version }}.tar.gz
-  sha256: 3abaf2d634e4c4ac4b931a338a3dd552fff3130a39ceb5b8dc250647575b5bad
+  sha256: 8a98ed05edd8efa2fb7baaee200f5c36eb36e1ea90d40f1d1612aeb9f9304652
 
 build:
   number: 0
