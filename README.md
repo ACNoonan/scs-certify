@@ -46,7 +46,7 @@ bound; see [Limits](#limits).
 From a local clone:
 
 ```bash
-cargo test                                         # 32 tests (invariants, witnesses, unit, doc-test)
+cargo test                                         # 33 tests (invariants, witnesses, unit, doc-test)
 cargo run --release --bin scs-certify -- --self-test
 ./reproduce.sh                                     # rebuilds all *_RESULTS.txt files
 ```
@@ -71,7 +71,7 @@ sol.is_certified_optimal();   // true when the two meet
 rotation, and `Or-Opt(1..3)`, returning `W_max`. It does not auto-switch to compact mode or
 invoke `LB_Rauzy`, `M_0` Multi-Cut, or exact BnB; those are orchestrated in `scs-certify`
 or called directly through `scs2approx::sam`, `scs2approx::rauzy`, `scs2approx::linear`,
-`scs2approx::multicut`, and `scs2approx::bnb`.
+`scs2approx::multicut`, `scs2approx::pack`, and `scs2approx::bnb`.
 
 ### CLI (`scs-certify`)
 
@@ -102,6 +102,9 @@ cargo run --release --bin scs-certify -- --rc --fasta --kmers 31 --acgt genome.f
 
 # Exact O(L) SAM substring-complexity spectrum (delta_sup and exact rational Kempa-Prezza delta_KP)
 cargo run --release --bin scs-certify -- --delta --json input.txt
+
+# Zero-copy (offset, len) string-table packer & codegen (Rust no_std, C, TypeScript, or JSON)
+cargo run --release --bin scs-certify -- --pack rust --prefix VOCAB --out vocab_packed.rs input.txt
 ```
 
 (`reads.fa`, `genome.fa`, `plasmid.fa`, and `input.txt` above are example paths to your own UTF-8 input files.)
@@ -112,6 +115,7 @@ FASTQ unless overridden; stdin defaults to line-delimited strings.
 Flags: `--compact`, `--cyclic`, `--rc` (combinable as `--cyclic --rc` for circular double-stranded
 DNA), `--exact` (pure-Rust exact Sparse MILP for `|E_+| <= 600` plus Held-Karp BnB fallback for
 `n_req <= 400`, or `n_req <= 200` for `--rc`), `--delta`,
+`--pack rust|c|ts|json` (with `--prefix <NAME>`, emits zero-relocation `POOL` + parallel `u32` offsets / `u16` lengths with built-in round-trip check),
 `--fasta`, `--fastq` (standard 4-line FASTQ; pipe gzipped files with `gunzip -c reads.fq.gz | scs-certify --fastq`),
 `--kmers <k>`, `--acgt`, `--json`, `-o` / `--out <file>`, `--out-fasta <file>`,
 `--out-masked <file>`, `--mask-mode min|max`, `--no-greedy`, `--no-multicut`, `--self-test`, `--help`.
